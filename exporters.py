@@ -34,6 +34,24 @@ CONTACTS_CSV_HEADERS = [
 ]
 
 
+import sys
+import shutil
+from database import get_all_contacts, get_all_projects, DEFAULT_DB_PATH, get_base_dir, is_temp_directory
+
+
+def _mirror_csv_if_applicable(src_path: str, filename: str) -> None:
+    """If running as a frozen executable in an extracted/permanent directory, also mirror the CSV next to the .exe."""
+    if getattr(sys, "frozen", False):
+        try:
+            exe_dir = os.path.dirname(sys.executable)
+            if not is_temp_directory(exe_dir):
+                dest_path = os.path.join(exe_dir, filename)
+                if os.path.abspath(src_path) != os.path.abspath(dest_path):
+                    shutil.copy2(src_path, dest_path)
+        except Exception:
+            pass
+
+
 def export_projects_to_csv(csv_path: str = PROJECTS_CSV_PATH, db_path: str = DEFAULT_DB_PATH) -> int:
     """Export all active projects from database to active_projects.csv with UTF-8 BOM."""
     projects: List[ActiveProject] = get_all_projects(db_path)
@@ -54,6 +72,7 @@ def export_projects_to_csv(csv_path: str = PROJECTS_CSV_PATH, db_path: str = DEF
                 "date found": p.date_found,
             }
             writer.writerow(row)
+    _mirror_csv_if_applicable(csv_path, "active_projects.csv")
     return len(projects)
 
 
@@ -79,6 +98,7 @@ def export_contacts_to_csv(csv_path: str = CONTACTS_CSV_PATH, db_path: str = DEF
                 "last_verified": c.last_verified,
             }
             writer.writerow(row)
+    _mirror_csv_if_applicable(csv_path, "contacts.csv")
     return len(contacts)
 
 

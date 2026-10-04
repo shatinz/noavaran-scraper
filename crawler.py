@@ -14,6 +14,7 @@ from database import (
     get_pending_frontier,
     update_frontier_status,
     DEFAULT_DB_PATH,
+    checkpoint_db,
 )
 from dedup import DeduplicationEngine
 from harvesters.search_engine import SearchHarvester
@@ -376,6 +377,7 @@ class LeadDiscoveryCrawler:
         export_stats = export_all_csvs(self.db_path)
         set_progress(1.0, "Crawl complete" if not cancelled else "Crawl stopped")
 
+        checkpoint_db(self.db_path)
         summary = {
             "run_id": run_id,
             "duration_sec": round(time.time() - start_time, 2),
@@ -532,6 +534,7 @@ class LeadDiscoveryCrawler:
         emit(f"Cache rebuild complete: {processed_contacts} contacts, {processed_projects} projects rebuilt.")
         set_progress(1.0, "Cache rebuild complete")
         export_stats = export_all_csvs(self.db_path)
+        checkpoint_db(self.db_path)
         return {
             "processed_raw_records": len(raw_rows),
             "processed_contacts": processed_contacts,

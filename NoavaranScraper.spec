@@ -2,7 +2,7 @@
 import os
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('icon.ico', '.'), ('assets', 'assets')]
+datas = [('icon.ico', '.'), ('assets', 'assets'), ('data', 'data')]
 binaries = []
 hiddenimports = [
     'sqlite3',

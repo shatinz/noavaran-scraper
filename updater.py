@@ -19,7 +19,7 @@ from database import get_base_dir
 
 logger = logging.getLogger(__name__)
 
-CURRENT_VERSION = "2.1.0"
+CURRENT_VERSION = "2.2.0"
 GITHUB_REPO = "shatinz/noavaran-scraper"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

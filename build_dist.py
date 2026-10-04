@@ -151,7 +151,7 @@ INNO_SETUP_CONTENT = r"""; Inno Setup Script for Noavaran Panjereh Scraper
 
 [Setup]
 AppName=Noavaran Panjereh Scraper
-AppVersion=1.0.0
+AppVersion=2.2.0
 AppPublisher=Noavaran Panjereh
 DefaultDirName={userappdata}\Programs\NoavaranScraper
 DefaultGroupName=Noavaran Panjereh
@@ -199,6 +199,10 @@ def main():
     assets_src = os.path.join(BASE_DIR, "assets")
     if os.path.exists(assets_src):
         shutil.copytree(assets_src, os.path.join(PACKAGE_DIR, "assets"), dirs_exist_ok=True)
+
+    data_src = os.path.join(BASE_DIR, "data")
+    if os.path.exists(data_src):
+        shutil.copytree(data_src, os.path.join(PACKAGE_DIR, "data"), dirs_exist_ok=True)
 
     with open(os.path.join(PACKAGE_DIR, "install.bat"), "w", encoding="utf-8") as f:
         f.write(INSTALL_BAT_CONTENT)

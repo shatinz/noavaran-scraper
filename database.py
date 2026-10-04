@@ -5,6 +5,9 @@ import uuid
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime
 
+import shutil
+import tempfile
+
 from normalizer import (
     normalize_persian_text,
     normalize_phone,
@@ -17,30 +20,160 @@ import sys
 from models import ContactEntity, ActiveProject
 
 
+def is_temp_directory(path: str) -> bool:
+    """
+    Checks if a directory path is located inside a temporary directory
+    (such as Windows Explorer zip extraction, WinRAR, 7-Zip, or %TEMP%).
+    """
+    if not path:
+        return False
+    try:
+        norm_path = os.path.normcase(os.path.abspath(path))
+        temp_dirs = [
+            tempfile.gettempdir(),
+            os.environ.get("TEMP", ""),
+            os.environ.get("TMP", ""),
+        ]
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        if localappdata:
+            temp_dirs.append(os.path.join(localappdata, "Temp"))
+        for candidate in temp_dirs:
+            if candidate:
+                norm_cand = os.path.normcase(os.path.abspath(candidate))
+                if norm_path == norm_cand or norm_path.startswith(norm_cand + os.sep):
+                    return True
+        # Check path segments for zip extraction folder patterns
+        parts = norm_path.replace("/", "\\").split("\\")
+        for part in parts:
+            p_lower = part.lower()
+            if p_lower.startswith(("temp1_", "temp2_", "temp3_", "rar$", "7zo", "7zg", "_mei")):
+                return True
+            if "wz" in p_lower and p_lower.endswith(".tmp"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def get_base_dir() -> str:
     """
-    Returns the writable directory for database and exports.
-    If running as a frozen executable:
-      - Uses the folder containing the .exe if writable (e.g. portable mode).
-      - If read-only (e.g. installed in Program Files), safely falls back to %LOCALAPPDATA%/NoavaranScraper.
+    Returns the persistent base directory for database, cache, and exports.
+    1. If running as Python script (development/tests):
+       Uses the repository folder containing database.py.
+    2. If running as frozen executable (.exe):
+       - If explicitly configured for portable mode (NOAVARAN_PORTABLE=1 or portable.txt exists in exe_dir)
+         AND exe_dir is NOT a temporary folder, uses exe_dir.
+       - Otherwise (default for all frozen runs, including when run from .zip or Temp):
+         Uses the safe, permanent Windows AppData folder (%LOCALAPPDATA%/NoavaranScraper).
+         This ensures data is NEVER deleted when closing the app or extracting a new version.
     """
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(sys.executable)
-        try:
-            test_path = os.path.join(exe_dir, f".perm_check_{os.getpid()}.tmp")
-            with open(test_path, "w") as f:
-                f.write("ok")
-            os.remove(test_path)
-            return exe_dir
-        except (PermissionError, OSError):
-            appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
-            fallback_dir = os.path.join(appdata, "NoavaranScraper")
-            os.makedirs(fallback_dir, exist_ok=True)
-            return fallback_dir
+        appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
+        fallback_dir = os.path.join(appdata, "NoavaranScraper")
+
+        # Check for explicit portable mode request (only valid if NOT running in a temporary directory)
+        is_temp = is_temp_directory(exe_dir)
+        explicit_portable = (
+            os.environ.get("NOAVARAN_PORTABLE") == "1"
+            or os.path.exists(os.path.join(exe_dir, "portable.txt"))
+            or os.path.exists(os.path.join(exe_dir, ".portable"))
+        )
+
+        if explicit_portable and not is_temp:
+            try:
+                test_path = os.path.join(exe_dir, f".perm_check_{os.getpid()}.tmp")
+                with open(test_path, "w") as f:
+                    f.write("ok")
+                os.remove(test_path)
+                return exe_dir
+            except (PermissionError, OSError):
+                pass
+
+        # Standard permanent directory for frozen application
+        os.makedirs(fallback_dir, exist_ok=True)
+        return fallback_dir
+
     return os.path.dirname(os.path.abspath(__file__))
 
 
 DEFAULT_DB_PATH = os.path.join(get_base_dir(), "data", "scraper_cache.db")
+
+
+def seed_database_if_needed(target_db: str) -> None:
+    """
+    If the target database does not exist or has 0 contacts,
+    copy from an available seed database (e.g. bundled in _MEIPASS,
+    in executable directory, or repository data folder).
+    """
+    target_abs = os.path.abspath(target_db)
+    
+    # Check if target DB already exists and has records
+    if os.path.exists(target_abs) and os.path.getsize(target_abs) > 0:
+        try:
+            with sqlite3.connect(target_abs, timeout=5.0) as check_conn:
+                c_cur = check_conn.cursor()
+                c_cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='contacts'")
+                if c_cur.fetchone()[0] > 0:
+                    c_cur.execute("SELECT count(*) FROM contacts")
+                    if c_cur.fetchone()[0] > 0:
+                        return  # Already populated with user data!
+        except Exception:
+            pass
+
+    # Find best candidate seed database
+    candidate_seed_paths = []
+    if hasattr(sys, "_MEIPASS"):
+        candidate_seed_paths.append(os.path.join(sys._MEIPASS, "data", "scraper_cache.db"))
+    if getattr(sys, "frozen", False):
+        candidate_seed_paths.append(os.path.join(os.path.dirname(sys.executable), "data", "scraper_cache.db"))
+    candidate_seed_paths.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "scraper_cache.db"))
+
+    for seed_path in candidate_seed_paths:
+        if seed_path and os.path.exists(seed_path) and os.path.getsize(seed_path) > 0 and os.path.abspath(seed_path) != target_abs:
+            try:
+                os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+                shutil.copy2(seed_path, target_abs)
+                return
+            except Exception:
+                pass
+
+
+def sync_legacy_db_if_present(target_db: str) -> None:
+    """
+    If running as frozen app and an existing database exists in exe_dir (and exe_dir != base_dir),
+    safely import any missing contacts and projects from that database into target_db.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        exe_dir = os.path.dirname(sys.executable)
+        legacy_db = os.path.join(exe_dir, "data", "scraper_cache.db")
+        if (
+            os.path.exists(legacy_db)
+            and os.path.getsize(legacy_db) > 0
+            and os.path.abspath(legacy_db) != os.path.abspath(target_db)
+            and not is_temp_directory(exe_dir)
+        ):
+            with sqlite3.connect(target_db, timeout=15.0) as conn:
+                conn.execute(f"ATTACH DATABASE '{legacy_db}' AS legacy_db")
+                conn.execute("INSERT OR IGNORE INTO contacts SELECT * FROM legacy_db.contacts")
+                conn.execute("INSERT OR IGNORE INTO active_projects SELECT * FROM legacy_db.active_projects")
+                conn.commit()
+                conn.execute("DETACH DATABASE legacy_db")
+    except Exception:
+        pass
+
+
+def checkpoint_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    """Flush and truncate SQLite write-ahead log to guarantee all commits are written to the main DB file."""
+    try:
+        if os.path.exists(db_path):
+            conn = sqlite3.connect(db_path, timeout=10.0)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.close()
+    except Exception:
+        pass
 
 
 def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -56,6 +189,9 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    if os.path.abspath(db_path) == os.path.abspath(DEFAULT_DB_PATH):
+        seed_database_if_needed(db_path)
+        sync_legacy_db_if_present(db_path)
     conn = get_connection(db_path)
     cur = conn.cursor()
 

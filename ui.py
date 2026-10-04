@@ -40,6 +40,8 @@ from database import (
     get_ambiguous_reviews,
     get_cache_stats,
     get_base_dir,
+    is_temp_directory,
+    checkpoint_db,
     get_crm_pipeline_items,
     get_lead_crm_status,
     save_lead_crm_status,
@@ -1557,6 +1559,8 @@ class ScraperApp:
         self._load_crm_from_db()
         self._append_log("✨ سامانه هوشمند کشف سرنخ نوآوران پنجره آماده است.", tag="success")
         self._append_log(f"📁 پایگاه داده در حال استفاده: {self.db_path}", tag="dim")
+        if getattr(sys, "frozen", False) and is_temp_directory(os.path.dirname(sys.executable)):
+            self._append_log("ℹ️ اجرای مستقیم از فایل فشرده (ZIP): تمامی سرنخ‌ها و داده‌ها به صورت خودکار در فضای دائمی سیستم (AppData) ذخیره می‌شوند و هرگز پاک نخواهند شد.", tag="info")
 
     def _refresh_stats(self):
         try:
@@ -2603,6 +2607,7 @@ class ScraperApp:
             messagebox.showerror("خطا", f"امکان باز کردن فایل وجود ندارد: {e}")
 
     def close(self):
+        checkpoint_db(self.db_path)
         self.stop_event.set()
         if hasattr(self, "_poll_job") and self._poll_job:
             try:
@@ -2629,6 +2634,7 @@ class ScraperApp:
             pass
 
     def _on_close(self):
+        checkpoint_db(self.db_path)
         if self.is_busy:
             if messagebox.askyesno("خروج از برنامه", "پویشگر در حال اجراست. آیا می‌خواهید عملیات متوقف و برنامه بسته شود؟"):
                 self.close()
