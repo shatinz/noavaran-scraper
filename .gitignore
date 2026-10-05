@@ -15,4 +15,6 @@ dist/NoavaranScraper-Package/
 dist/*.zip
 dist/*.csv
 dist/*.db
-
+app_state.json
+updates/
+data/backups/

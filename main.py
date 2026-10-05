@@ -19,6 +19,7 @@ from crawler import LeadDiscoveryCrawler
 from exporters import export_all_csvs
 from validate_benchmark import run_benchmark_audit
 from database import get_connection, DEFAULT_DB_PATH, init_db, get_cache_stats
+from updater import cleanup_previous_versions
 
 def _setup_console_io():
     # If run in windowed mode from terminal or redirected to a pipe, attach handles so CLI output works
@@ -83,6 +84,10 @@ _setup_console_io()
 
 def main():
     init_db(DEFAULT_DB_PATH)
+    try:
+        cleanup_previous_versions()
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Noavaran Panjereh Lead Discovery Scraper")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 

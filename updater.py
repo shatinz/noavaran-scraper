@@ -19,7 +19,7 @@ from database import get_base_dir
 
 logger = logging.getLogger(__name__)
 
-CURRENT_VERSION = "2.2.0"
+CURRENT_VERSION = "2.2.2"
 GITHUB_REPO = "shatinz/noavaran-scraper"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -170,13 +170,164 @@ def download_update(
     return target_path
 
 
+def get_app_state_path() -> str:
+    """Returns the path to the app state file storing current/previous version and executable path."""
+    return os.path.join(get_base_dir(), "app_state.json")
+
+
+def load_app_state() -> Dict[str, Any]:
+    """Loads the application state dictionary."""
+    state_file = get_app_state_path()
+    if os.path.exists(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_app_state(state: Dict[str, Any]) -> None:
+    """Saves the application state dictionary safely."""
+    state_file = get_app_state_path()
+    try:
+        os.makedirs(os.path.dirname(state_file), exist_ok=True)
+        temp_state = state_file + ".tmp"
+        with open(temp_state, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(temp_state, state_file)
+    except Exception as e:
+        logger.warning(f"Failed to save app state: {e}")
+
+
+def record_app_launch(current_version: str = CURRENT_VERSION, current_exe: Optional[str] = None) -> None:
+    """Records the current running version and executable path into app_state.json."""
+    if not current_exe:
+        current_exe = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+    state = load_app_state()
+    state["current_version"] = current_version
+    state["current_exe"] = os.path.abspath(current_exe)
+    state["last_launched_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    save_app_state(state)
+
+
+def cleanup_previous_versions(
+    current_version: str = CURRENT_VERSION,
+    current_exe: Optional[str] = None,
+) -> Tuple[int, List[str]]:
+    """
+    Automatically cleans up previous versions and backup/temporary files:
+    1. Removes any previous version executable recorded in app_state.json if it differs from the current executable.
+    2. Deletes leftover .old, .old_version, .bak files and older version executables in the executable directory.
+    3. Cleans up staging update files (.part, old .exe/.zip) in the updates folder.
+    4. Ensures the existing current version is preserved and registered in app_state.json.
+    Returns (deleted_count, list_of_deleted_items).
+    """
+    deleted_items: List[str] = []
+
+    if not current_exe:
+        current_exe = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+    current_exe_abs = os.path.normcase(os.path.abspath(current_exe))
+    is_frozen = getattr(sys, "frozen", False)
+    curr_v_tuple = parse_version(current_version)
+
+    # 1. Inspect app_state.json for previous version executable
+    state = load_app_state()
+    prev_exe = state.get("pending_delete_exe") or state.get("current_exe")
+    prev_version_str = state.get("current_version") or ""
+
+    if prev_exe and os.path.exists(prev_exe) and os.path.isfile(prev_exe):
+        prev_exe_abs = os.path.normcase(os.path.abspath(prev_exe))
+        # Ensure it is not the current executable and not python interpreter
+        if prev_exe_abs != current_exe_abs and not prev_exe_abs.endswith(("python.exe", "pythonw.exe")):
+            # Verify it is either explicitly marked for deletion or an older version
+            is_pending = bool(state.get("pending_delete_exe"))
+            is_older = prev_version_str and parse_version(prev_version_str) < curr_v_tuple
+            if is_pending or is_older:
+                try:
+                    os.remove(prev_exe)
+                    deleted_items.append(f"Old executable: {prev_exe}")
+                    logger.info(f"Deleted previous version executable: {prev_exe}")
+                except Exception as e:
+                    logger.warning(f"Could not delete previous executable {prev_exe}: {e}")
+
+    # Clear pending_delete_exe if processed or non-existent
+    if "pending_delete_exe" in state:
+        state.pop("pending_delete_exe", None)
+
+    # 2. Inspect current executable directory for old backups and previous version binaries
+    if is_frozen and os.path.isfile(current_exe):
+        exe_dir = os.path.dirname(os.path.abspath(current_exe))
+        try:
+            for fname in os.listdir(exe_dir):
+                fpath = os.path.join(exe_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                fpath_abs = os.path.normcase(os.path.abspath(fpath))
+                if fpath_abs == current_exe_abs:
+                    continue  # Keep the existing current version!
+
+                fname_lower = fname.lower()
+
+                # A. Old update backups or temporary swap files
+                if (
+                    fname_lower.endswith((".old", ".old_version", ".bak", ".prev_version", ".tmp"))
+                    and ("noavaran" in fname_lower or "update" in fname_lower)
+                ):
+                    try:
+                        os.remove(fpath)
+                        deleted_items.append(f"Backup file: {fname}")
+                    except Exception:
+                        pass
+                    continue
+
+                # B. Any sibling executable matching NoavaranScraper with older semantic version
+                if fname_lower.startswith("noavaran") and fname_lower.endswith(".exe"):
+                    match = re.search(r"v?(\d+\.\d+(\.\d+)?)", fname)
+                    if match:
+                        f_v = parse_version(match.group(1))
+                        if f_v < curr_v_tuple:
+                            try:
+                                os.remove(fpath)
+                                deleted_items.append(f"Older version: {fname}")
+                            except Exception:
+                                pass
+        except Exception as e:
+            logger.warning(f"Error scanning executable directory for old versions: {e}")
+
+    # 3. Clean up staging files in updates/ folder
+    updates_dir = os.path.join(get_base_dir(), "updates")
+    if os.path.exists(updates_dir):
+        try:
+            for item in os.listdir(updates_dir):
+                item_path = os.path.join(updates_dir, item)
+                if not os.path.isfile(item_path):
+                    continue
+                # Delete old downloaded executables, zips, part files, and batch scripts
+                if item.endswith((".part", ".bat", ".tmp")) or item.lower().startswith("noavaranscraper"):
+                    try:
+                        os.remove(item_path)
+                        deleted_items.append(f"Staged update file: {item}")
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning(f"Error cleaning updates staging directory: {e}")
+
+    # 4. Update app_state with current executable info
+    record_app_launch(current_version, current_exe)
+
+    return len(deleted_items), deleted_items
+
+
 def apply_update_and_restart(new_binary_path: str, target_exe_path: Optional[str] = None) -> bool:
     """
     Safely applies the update by executing a detached batch script on Windows that:
-    1. Waits for the current process (PID) to exit.
-    2. Overwrites the target executable with the newly downloaded binary.
-    3. Launches the newly updated executable.
-    4. Cleans up the temporary update file and batch script.
+    1. Checkpoints and safely backs up the database.
+    2. Records the old executable path for cleanup.
+    3. Waits for the current process (PID) to exit.
+    4. Swaps the executable and deletes the previous version.
+    5. Launches the newly updated executable.
+    6. Cleans up temporary update files and runner script.
     """
     if not os.path.exists(new_binary_path):
         raise FileNotFoundError(f"Downloaded binary not found at: {new_binary_path}")
@@ -189,6 +340,24 @@ def apply_update_and_restart(new_binary_path: str, target_exe_path: Optional[str
         # Development mode fallback
         logger.info("Running in Python development environment. Cannot swap running Python interpreter.")
         return False
+
+    # Safely checkpoint and backup database before update
+    try:
+        from database import checkpoint_db, backup_database_for_update, DEFAULT_DB_PATH
+        checkpoint_db(DEFAULT_DB_PATH)
+        backup_database_for_update(DEFAULT_DB_PATH)
+        logger.info("Database successfully checkpointed and backed up before update.")
+    except Exception as e:
+        logger.warning(f"Database pre-update backup warning: {e}")
+
+    # Record state so that when the new version starts, it knows about the previous version
+    try:
+        state = load_app_state()
+        state["pending_delete_exe"] = os.path.abspath(target_exe)
+        state["last_version"] = CURRENT_VERSION
+        save_app_state(state)
+    except Exception:
+        pass
 
     updates_dir = os.path.dirname(os.path.abspath(new_binary_path))
     bat_path = os.path.join(updates_dir, "update_runner.bat")
@@ -210,19 +379,27 @@ if %errorlevel% equ 0 (
     goto WAIT_PID
 )
 
-echo Swapping executable to new version...
+echo Removing previous version and swapping to new version...
+if exist "{target_exe}" (
+    move /y "{target_exe}" "{target_exe}.old_version" >nul 2>&1
+)
+
 copy /y "{new_binary_path}" "{target_exe}" >nul
 if %errorlevel% neq 0 (
-    echo Retrying file copy in 2 seconds...
+    echo Retrying file swap in 2 seconds...
     timeout /t 2 /nobreak >nul
     copy /y "{new_binary_path}" "{target_exe}" >nul
 )
+
+del /f /q "{target_exe}.old_version" >nul 2>&1
+del /f /q "{target_exe}.bak" >nul 2>&1
 
 echo Starting updated application...
 start "" "{target_exe}"
 
 echo Cleaning up temporary update files...
-del "{new_binary_path}" >nul 2>&1
+del /f /q "{new_binary_path}" >nul 2>&1
+del /f /q "{updates_dir}\\*.part" >nul 2>&1
 (goto) 2>nul & del "%~f0"
 """
 

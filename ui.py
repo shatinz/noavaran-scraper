@@ -1561,6 +1561,12 @@ class ScraperApp:
         self._append_log(f"📁 پایگاه داده در حال استفاده: {self.db_path}", tag="dim")
         if getattr(sys, "frozen", False) and is_temp_directory(os.path.dirname(sys.executable)):
             self._append_log("ℹ️ اجرای مستقیم از فایل فشرده (ZIP): تمامی سرنخ‌ها و داده‌ها به صورت خودکار در فضای دائمی سیستم (AppData) ذخیره می‌شوند و هرگز پاک نخواهند شد.", tag="info")
+        try:
+            del_cnt, del_items = updater.cleanup_previous_versions()
+            if del_cnt > 0:
+                self._append_log(f"🧹 نسخه قبلی برنامه با موفقیت از سیستم پاکسازی شد ({del_cnt} مورد).", tag="info")
+        except Exception:
+            pass
 
     def _refresh_stats(self):
         try:

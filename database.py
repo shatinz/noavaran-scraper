@@ -102,24 +102,26 @@ DEFAULT_DB_PATH = os.path.join(get_base_dir(), "data", "scraper_cache.db")
 
 def seed_database_if_needed(target_db: str) -> None:
     """
-    If the target database does not exist or has 0 contacts,
+    If the target database does not exist or has 0 bytes/0 tables,
     copy from an available seed database (e.g. bundled in _MEIPASS,
     in executable directory, or repository data folder).
+    NEVER overwrites an existing user database.
     """
     target_abs = os.path.abspath(target_db)
-    
-    # Check if target DB already exists and has records
+
+    # Check if target DB already exists and has tables or records
     if os.path.exists(target_abs) and os.path.getsize(target_abs) > 0:
         try:
-            with sqlite3.connect(target_abs, timeout=5.0) as check_conn:
+            check_conn = sqlite3.connect(target_abs, timeout=5.0)
+            try:
                 c_cur = check_conn.cursor()
-                c_cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='contacts'")
+                c_cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table'")
                 if c_cur.fetchone()[0] > 0:
-                    c_cur.execute("SELECT count(*) FROM contacts")
-                    if c_cur.fetchone()[0] > 0:
-                        return  # Already populated with user data!
+                    return  # Already has tables and schema! Never overwrite existing database.
+            finally:
+                check_conn.close()
         except Exception:
-            pass
+            return  # If non-empty file exists, do not overwrite blindly
 
     # Find best candidate seed database
     candidate_seed_paths = []
@@ -142,7 +144,7 @@ def seed_database_if_needed(target_db: str) -> None:
 def sync_legacy_db_if_present(target_db: str) -> None:
     """
     If running as frozen app and an existing database exists in exe_dir (and exe_dir != base_dir),
-    safely import any missing contacts and projects from that database into target_db.
+    safely import any missing contacts, projects, and CRM records from that database into target_db.
     """
     if not getattr(sys, "frozen", False):
         return
@@ -157,8 +159,20 @@ def sync_legacy_db_if_present(target_db: str) -> None:
         ):
             with sqlite3.connect(target_db, timeout=15.0) as conn:
                 conn.execute(f"ATTACH DATABASE '{legacy_db}' AS legacy_db")
-                conn.execute("INSERT OR IGNORE INTO contacts SELECT * FROM legacy_db.contacts")
-                conn.execute("INSERT OR IGNORE INTO active_projects SELECT * FROM legacy_db.active_projects")
+                cur = conn.cursor()
+                cur.execute("SELECT name FROM legacy_db.sqlite_master WHERE type='table'")
+                legacy_tables = {row[0] for row in cur.fetchall()}
+
+                if "contacts" in legacy_tables:
+                    conn.execute("INSERT OR IGNORE INTO contacts SELECT * FROM legacy_db.contacts")
+                if "active_projects" in legacy_tables:
+                    conn.execute("INSERT OR IGNORE INTO active_projects SELECT * FROM legacy_db.active_projects")
+                if "crm_lead_status" in legacy_tables:
+                    conn.execute("INSERT OR IGNORE INTO crm_lead_status SELECT * FROM legacy_db.crm_lead_status")
+                if "crm_activities" in legacy_tables:
+                    conn.execute("INSERT OR IGNORE INTO crm_activities SELECT * FROM legacy_db.crm_activities")
+                if "crm_templates" in legacy_tables:
+                    conn.execute("INSERT OR IGNORE INTO crm_templates SELECT * FROM legacy_db.crm_templates")
                 conn.commit()
                 conn.execute("DETACH DATABASE legacy_db")
     except Exception:
@@ -174,6 +188,63 @@ def checkpoint_db(db_path: str = DEFAULT_DB_PATH) -> None:
             conn.close()
     except Exception:
         pass
+
+
+def backup_database_for_update(db_path: str = DEFAULT_DB_PATH, max_backups: int = 5) -> Optional[str]:
+    """
+    Safely creates a consistent SQLite backup of the database before an update is applied.
+    Flushes WAL, copies using SQLite online backup API, and rotates old backups.
+    Returns the path to the backup file if successful, or None.
+    """
+    try:
+        db_abs = os.path.abspath(db_path)
+        if not os.path.exists(db_abs) or os.path.getsize(db_abs) == 0:
+            return None
+
+        # Flush WAL first
+        checkpoint_db(db_abs)
+
+        backups_dir = os.path.join(os.path.dirname(db_abs), "backups")
+        os.makedirs(backups_dir, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_filename = f"scraper_cache_backup_{timestamp}.db"
+        backup_path = os.path.join(backups_dir, backup_filename)
+
+        # Use sqlite3 online backup API for crash-safe, non-blocking copy
+        src_conn = sqlite3.connect(db_abs, timeout=15.0)
+        dst_conn = sqlite3.connect(backup_path, timeout=15.0)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            try:
+                dst_conn.close()
+            except Exception:
+                pass
+            try:
+                src_conn.close()
+            except Exception:
+                pass
+
+        # Rotate backups to keep only newest max_backups
+        existing_backups = sorted(
+            [
+                os.path.join(backups_dir, f)
+                for f in os.listdir(backups_dir)
+                if f.startswith("scraper_cache_backup_") and f.endswith(".db")
+            ],
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+        )
+        while len(existing_backups) > max_backups:
+            oldest = existing_backups.pop(0)
+            try:
+                os.remove(oldest)
+            except OSError:
+                pass
+
+        return backup_path
+    except Exception:
+        return None
 
 
 def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:

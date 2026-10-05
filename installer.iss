@@ -3,7 +3,7 @@
 
 [Setup]
 AppName=Noavaran Panjereh Scraper
-AppVersion=2.2.0
+AppVersion=2.2.2
 AppPublisher=Noavaran Panjereh
 DefaultDirName={userappdata}\Programs\NoavaranScraper
 DefaultGroupName=Noavaran Panjereh

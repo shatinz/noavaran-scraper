@@ -16,15 +16,16 @@ from database import (
     upsert_project_db,
     get_all_contacts,
     get_all_projects,
+    backup_database_for_update,
 )
 from models import ContactEntity, ActiveProject
 
 
-def test_version_bump_to_2_2_0():
-    """Verify application version is bumped to 2.2.0."""
-    assert updater.CURRENT_VERSION == "2.2.0"
-    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 2, 0)
-    assert updater.parse_version(updater.CURRENT_VERSION) > updater.parse_version("2.1.0")
+def test_version_bump_to_2_2_2():
+    """Verify application version is bumped to 2.2.2."""
+    assert updater.CURRENT_VERSION == "2.2.2"
+    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 2, 2)
+    assert updater.parse_version(updater.CURRENT_VERSION) > updater.parse_version("2.2.0")
 
 
 def test_is_temp_directory():
@@ -120,3 +121,99 @@ def test_persistence_across_app_sessions():
 
         assert any("نقش آفرین" in cont.company for cont in contacts_reloaded)
         assert any("برج آفتاب" in proj.project_name for proj in projects_reloaded)
+
+
+def test_cleanup_previous_versions():
+    """Verify that cleanup_previous_versions automatically deletes previous versions and preserves the existing one."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        # Mock base_dir to tmp_dir
+        with patch("updater.get_base_dir", return_value=tmp_dir):
+            current_exe = os.path.join(tmp_dir, "NoavaranScraper.exe")
+            with open(current_exe, "w") as f:
+                f.write("current v2.2.2 binary")
+
+            # 1. Simulate an old version recorded in app_state.json
+            old_recorded_exe = os.path.join(tmp_dir, "NoavaranScraper_v2.2.0.exe")
+            with open(old_recorded_exe, "w") as f:
+                f.write("old v2.2.0 binary")
+
+            state = {
+                "current_version": "2.2.0",
+                "current_exe": old_recorded_exe,
+            }
+            updater.save_app_state(state)
+
+            # 2. Simulate leftover backup and staging files
+            old_backup = os.path.join(tmp_dir, "NoavaranScraper.exe.old_version")
+            with open(old_backup, "w") as f:
+                f.write("old backup")
+
+            updates_dir = os.path.join(tmp_dir, "updates")
+            os.makedirs(updates_dir, exist_ok=True)
+            staged_part = os.path.join(updates_dir, "NoavaranScraper.exe.part")
+            with open(staged_part, "w") as f:
+                f.write("partial download")
+
+            # Run cleanup
+            with patch.object(sys, "frozen", True, create=True):
+                del_count, deleted = updater.cleanup_previous_versions(
+                    current_version="2.2.2",
+                    current_exe=current_exe,
+                )
+
+            assert del_count >= 3
+            # Current existing version MUST be preserved
+            assert os.path.exists(current_exe)
+            # Old version, backup, and staged part MUST be deleted
+            assert not os.path.exists(old_recorded_exe)
+            assert not os.path.exists(old_backup)
+            assert not os.path.exists(staged_part)
+
+            # App state must now reflect existing version
+            new_state = updater.load_app_state()
+            assert new_state["current_version"] == "2.2.2"
+            assert os.path.normcase(new_state["current_exe"]) == os.path.normcase(current_exe)
+
+
+def test_database_stability_during_updates():
+    """Verify that existing user data is protected against overwrite during updates and can be backed up."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        user_db = os.path.join(tmp_dir, "user_data.db")
+        init_db(user_db)
+
+        # Insert user data
+        c = ContactEntity(
+            entity_type="office",
+            name="مهندس پایداری دیتابیس",
+            company="شرکت سازه پایدار",
+            city="Isfahan",
+            phone="09139990000",
+            email="paydar@example.com",
+            confidence="verified",
+        )
+        upsert_contact_db(c, user_db)
+        checkpoint_db(user_db)
+
+        # 1. Verify seed_database_if_needed NEVER overwrites the database
+        seed_database_if_needed(user_db)
+        contacts = get_all_contacts(user_db)
+        assert len(contacts) == 1
+        assert contacts[0].name == "مهندس پایداری دیتابیس"
+
+        # 2. Verify pre-update online backup works cleanly
+        backup_path = backup_database_for_update(user_db)
+        assert backup_path is not None
+        assert os.path.exists(backup_path)
+
+        # Check backup content integrity with explicit connection closure
+        conn = sqlite3.connect(backup_path)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM contacts WHERE normalized_phone='09139990000'")
+        row = cur.fetchone()
+        conn.close()
+        assert row is not None
+        assert row[0] == "مهندس پایداری دیتابیس"
+
+        checkpoint_db(user_db)
+        checkpoint_db(backup_path)
+
