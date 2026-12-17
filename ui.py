@@ -653,7 +653,7 @@ class ScraperApp:
             setattr(self, var_name, spn)
 
         add_config_row(0, "حداکثر دفعات جستجو (Max Passes):", "spn_passes", 1, 100, 12)
-        add_config_row(1, "محدودیت توقف توالی صفر (Streak Limit):", "spn_streak", 1, 20, 4)
+        add_config_row(1, "انتقال به صف پس از جستجوهای بی‌نتیجه:", "spn_streak", 1, 20, 4)
         add_config_row(2, "بودجه زمانی (ثانیه) (Budget Sec):", "spn_budget", 30, 3600, 180)
         add_config_row(3, "کانال‌های تلگرام (Telegram Channels):", "spn_tg", 1, 10, 4)
         add_config_row(4, "نتایج به ازای جستجو (Results/Query):", "spn_results", 1, 30, 5)
@@ -661,6 +661,10 @@ class ScraperApp:
 
         form_grid.grid_columnconfigure(0, weight=1)
         form_grid.grid_columnconfigure(1, weight=1)
+
+        self.continuous = tk.BooleanVar(value=True)
+        ttk.Checkbutton(config_frame, variable=self.continuous,
+                        text="پویش پیوسته تا توقف دستی (Continuous)").pack(anchor="e")
 
         # Action Buttons
         btn_frame = ttk.Frame(config_frame, padding=(0, 6, 0, 0))
@@ -2323,6 +2327,7 @@ class ScraperApp:
             messagebox.showerror("خطای ورودی", "لطفاً مقادیر عددی معتبر و مثبت در تنظیمات وارد نمایید.")
             return
 
+        continuous = self.continuous.get()
         self.stop_event.clear()
         self._set_busy_state(True, "در حال آغاز پویشگر...")
         self._append_log("\n" + "=" * 60, tag="dim")
@@ -2331,7 +2336,7 @@ class ScraperApp:
         def target():
             try:
                 crawler = LeadDiscoveryCrawler(self.db_path)
-                summary = crawler.run(
+                options = dict(
                     max_passes=passes,
                     streak_limit=streak,
                     time_budget_sec=budget,
@@ -2342,6 +2347,11 @@ class ScraperApp:
                     log_fn=lambda m: self.msg_queue.put(("log", m)),
                     progress_fn=lambda pct, st: self.msg_queue.put(("progress", (pct, st))),
                 )
+                if continuous:
+                    summary = crawler.run_continuously(
+                        on_cycle=lambda result: self.msg_queue.put(("cycle", result)), **options)
+                else:
+                    summary = crawler.run(**options)
                 self.msg_queue.put(("crawl_done", summary))
             except Exception as ex:
                 self.msg_queue.put(("error", str(ex)))
@@ -2420,8 +2430,9 @@ class ScraperApp:
                     self.crawl_status_lbl.config(text=status)
                     self.lbl_status_left.config(text=status)
 
-                elif msg_type == "crawl_done":
-                    self._set_busy_state(False)
+                elif msg_type in ("cycle", "crawl_done"):
+                    if msg_type == "crawl_done":
+                        self._set_busy_state(False)
                     is_cancelled = payload.get("cancelled", False)
                     if is_cancelled:
                         self._append_log("⏹ عملیات پویش توسط کاربر متوقف شد.", tag="warning")
@@ -2433,6 +2444,8 @@ class ScraperApp:
                     self._load_projects_from_db()
                     self._load_reviews_from_db()
                     self._load_crm_from_db()
+                    if msg_type == "cycle":
+                        continue
                     title = "توقف عملیات" if is_cancelled else "پایان عملیات"
                     status_msg = "عملیات توسط کاربر متوقف شد." if is_cancelled else "پویش به اتمام رسید."
                     messagebox.showinfo(title, f"{status_msg}\nرکوردهای جدید: {payload.get('new_entities_this_run', 0)}\nمدت زمان: {payload.get('duration_sec', 0)}s")
@@ -2534,6 +2547,8 @@ class ScraperApp:
                 tag = "warning"
 
         self.txt_log.insert(tk.END, line, tag)
+        if int(self.txt_log.index("end-1c").split(".")[0]) > 2500:
+            self.txt_log.delete("1.0", "501.0")
         if self.var_autoscroll.get():
             self.txt_log.see(tk.END)
 

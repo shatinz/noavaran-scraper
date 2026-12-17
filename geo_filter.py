@@ -59,7 +59,10 @@ TOP_TIER_STUDENT_AWARDS = [
     'انجمن علمی معماری', 'دبیر انجمن',
 ]
 
-INTERNATIONAL_INDICATORS = [
+from harvesters.markets import MARKETS
+
+INTERNATIONAL_INDICATORS = [normalize_persian_text(v).lower()
+                            for name, aliases in MARKETS.items() for v in [name, *aliases]] + [
     'dubai', 'uae', 'emirates', 'doha', 'qatar', 'muscat', 'oman',
     'istanbul', 'turkey', 'frankfurt', 'berlin', 'germany', 'milan',
     'italy', 'london', 'uk', 'دبی', 'امارات', 'عمان', 'قطر', 'ترکیه',
@@ -150,6 +153,8 @@ def should_admit_entity(entity_type: str, geo_tier: str, context_text: str) -> T
     if geo_tier == "international":
         if entity_type in ("office", "contractor"):
             return True, "Admitted opportunistic international architecture/contracting firm"
+        if re.search(r"architect|civil engineer|مهندس عمران|معمار", context_text, re.I):
+            return True, "Architecture or civil engineering professional"
         return False, "International non-firm excluded from v1 sweep"
 
     return True, "Default admission"

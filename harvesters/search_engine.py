@@ -1,4 +1,8 @@
 import os
+import base64
+from urllib.parse import urlparse, parse_qs
+import requests
+from bs4 import BeautifulSoup
 import time
 import random
 import re
@@ -16,30 +20,64 @@ from harvesters.text_parser import (
     extract_architects,
     extract_contractors,
     is_excluded_project,
+    relevant_sector,
+    is_excluded_domain,
 )
 
 
 class SearchHarvester:
-    def __init__(self, max_retries: int = 3, delay_range: tuple = (1.0, 2.5)):
+    def __init__(self, max_retries: int = 1, delay_range: tuple = (1.0, 2.5)):
         self.max_retries = max_retries
         self.delay_range = delay_range
-        self.proxy_url = os.environ.get("HTTP_PROXY") or "http://127.0.0.1:10808"
+        self.proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or requests.utils.get_environ_proxies("https://www.bing.com").get("https")
+
+    @staticmethod
+    def bing_results(query, limit):
+        response = requests.get("https://www.bing.com/search", params={"q": query},
+                                timeout=7, headers={"User-Agent": "Mozilla/5.0"})
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, "html.parser")
+        results = []
+        for row in soup.select("li.b_algo"):
+            link = row.select_one("h2 a[href]")
+            if not link:
+                continue
+            href = link["href"]
+            try:
+                target = parse_qs(urlparse(href).query).get("u", [""])[0]
+                if urlparse(href).hostname == "www.bing.com" and target.startswith("a1"):
+                    href = base64.urlsafe_b64decode(target[2:] + "===").decode()
+                if urlparse(href).scheme not in ("http", "https"):
+                    continue
+            except ValueError:
+                continue
+            snippet = row.select_one("p")
+            results.append(dict(href=href, title=link.get_text(" ", strip=True),
+                                body=snippet.get_text(" ", strip=True) if snippet else ""))
+            if len(results) >= limit:
+                break
+        return results
 
     def search_query(self, query: str, max_results: int = 10) -> List[Dict[str, Any]]:
         """Run search query via DDGS with proxy resilience and randomized jitter."""
+        self.last_error = None
+        try:
+            time.sleep(random.uniform(*self.delay_range))
+            results = self.bing_results(query, max_results)
+            results = [r for r in results if relevant_sector(r["title"] + " " + r["body"])
+                       and not is_excluded_domain(r["href"])]
+            if results:
+                return results
+        except (requests.RequestException, ValueError):
+            pass
         for attempt in range(self.max_retries):
             try:
                 time.sleep(random.uniform(*self.delay_range))
-                ddgs = DDGS(timeout=10, proxy=self.proxy_url)
-                results = list(ddgs.text(query, max_results=max_results))
+                ddgs = DDGS(timeout=5, proxy=self.proxy_url)
+                results = list(ddgs.text(query, max_results=max_results, backend="duckduckgo"))
                 return results
-            except Exception:
-                try:
-                    ddgs = DDGS(timeout=10)
-                    results = list(ddgs.text(query, max_results=max_results))
-                    return results
-                except Exception:
-                    time.sleep(1.5 * (attempt + 1))
+            except Exception as exc:
+                self.last_error = type(exc).__name__
         return []
 
     def parse_linkedin_snippet(self, item: Dict[str, Any]) -> Optional[ContactEntity]:
@@ -85,6 +123,8 @@ class SearchHarvester:
 
         # LinkedIn company URL check: /company/ must be office or contractor, never individual
         is_company = "/company/" in url.lower()
+        if not is_company and "/in/" in url and entity_type != "student":
+            entity_type = "individual"
         if is_company:
             contractor_keywords = ["پیمانکار", "مجری", "سازه", "صنعتی", "تولید", "ساختمانی", "فولاد", "contractor", "construction", "industrial", "steel"]
             if any(k in combined_text.lower() for k in contractor_keywords):

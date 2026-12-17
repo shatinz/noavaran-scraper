@@ -10,6 +10,7 @@ from datetime import datetime
 from models import ContactEntity, ActiveProject
 from database import (
     init_db,
+    next_source,
     add_frontier_urls,
     get_pending_frontier,
     update_frontier_status,
@@ -27,6 +28,7 @@ from harvesters.text_parser import (
     extract_emails,
     extract_social_handles,
     clean_party_candidate,
+    relevant_sector,
 )
 from geo_filter import classify_geography
 from normalizer import (
@@ -36,6 +38,7 @@ from normalizer import (
     normalize_phone,
     GENERIC_TITLES,
 )
+from harvesters.markets import expanded_queries
 from exporters import export_all_csvs
 
 # Balanced interleaved queries across all 4 target categories and geographic tiers
@@ -89,6 +92,26 @@ SEED_QUERIES = [
 ]
 
 
+# Keep legacy searches, interleaved with broader markets from the first pass.
+expanded = list(expanded_queries())
+for i, query in enumerate(SEED_QUERIES):
+    expanded.insert(3 * i, query)
+SEED_QUERIES = expanded
+
+DIRECT_SITES = [
+    "https://www.caoi.ir/en/firms.html",
+    "https://www.godwinaustenjohnson.com/",
+    "https://nextoffice.co/ir",
+    "https://zavarchitects.com/",
+    "https://www.dewan-architects.com/",
+    "https://www.tabanlioglu.com/",
+    "https://www.dar.com/",
+    "https://www.archdaily.com/office/nextoffice",
+    "https://www.archdaily.com/office",
+    "https://www.archdaily.com/office/iran-bon-architecture-and-engineering-consultants",
+]
+
+
 class LeadDiscoveryCrawler:
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self.db_path = db_path
@@ -97,6 +120,27 @@ class LeadDiscoveryCrawler:
         self.search_harvester = SearchHarvester()
         self.telegram_scraper = TelegramScraper()
         self.web_extractor = TargetedWebExtractor()
+
+    def run_continuously(self, *, stop_event, on_cycle, log_fn, **options):
+        idle = 0
+        total = 0
+        started = time.monotonic()
+        while not stop_event.is_set():
+            try:
+                result = self.run(stop_event=stop_event, log_fn=log_fn, **options)
+                total += result["new_entities_this_run"]
+                if result["cancelled"] or stop_event.is_set():
+                    break
+                on_cycle(result)
+                idle = 0 if result["new_entities_this_run"] else min(idle + 1, 5)
+            except Exception as exc:
+                log_fn(f"Cycle failed ({type(exc).__name__}): {exc}")
+                idle = min(idle + 1, 5)
+            delay = min(300, 15 * 2 ** idle)
+            log_fn(f"Next cycle in {delay}s. Stop cancels the wait.")
+            stop_event.wait(delay)
+        return dict(cancelled=True, new_entities_this_run=total,
+                    duration_sec=round(time.monotonic() - started, 2))
 
     def run(
         self,
@@ -124,7 +168,8 @@ class LeadDiscoveryCrawler:
         start_time = time.time()
 
         def emit(msg: str) -> None:
-            print(msg)
+            if not log_fn:
+                print(msg)
             if log_fn:
                 try:
                     log_fn(msg)
@@ -147,17 +192,20 @@ class LeadDiscoveryCrawler:
         # Step 1: Telegram Channel Harvest (Fast direct HTTP previews)
         emit(f"[{run_id}] Starting Telegram Harvester Pass...")
         set_progress(0.05, "Telegram Harvester Pass...")
-        tg_channels = DEFAULT_TELEGRAM_CHANNELS[:max_telegram_channels]
-        for ch_idx, ch in enumerate(tg_channels):
+        if max_frontier_items:
+            add_frontier_urls([dict(url=url, category="office") for url in DIRECT_SITES], self.db_path)
+        tg_channels = range(min(len(DEFAULT_TELEGRAM_CHANNELS), max_telegram_channels))
+        for ch_idx in tg_channels:
             if stop_event and stop_event.is_set():
                 emit(f"[{run_id}] Crawl stopped by user.")
                 cancelled = True
                 break
 
-            if time.time() - start_time > time_budget_sec:
+            if time.time() - start_time > time_budget_sec * 0.25:
                 emit("Time budget reached during Telegram pass.")
                 break
 
+            ch = next_source("telegram", DEFAULT_TELEGRAM_CHANNELS, self.db_path)
             posts, _ = self.telegram_scraper.fetch_channel_messages(ch)
             ch_contacts = 0
             ch_projects = 0
@@ -167,13 +215,13 @@ class LeadDiscoveryCrawler:
                 for c in contacts:
                     _, action = self.dedup.process_contact(c, run_id=run_id, source_type="telegram")
                     total_contacts_discovered += 1
-                    if action in ("created_new", "merged_fuzzy"):
+                    if action == "created_new":
                         ch_contacts += 1
                         new_entities_this_run += 1
                 for pr in projects:
                     _, action = self.dedup.process_project(pr, run_id=run_id, source_type="telegram")
                     total_projects_discovered += 1
-                    if action in ("created_new", "merged_fuzzy"):
+                    if action == "created_new":
                         ch_projects += 1
                         new_entities_this_run += 1
 
@@ -188,23 +236,24 @@ class LeadDiscoveryCrawler:
         # Step 2: Search Engine Queries Pass
         if not cancelled:
             emit(f"[{run_id}] Starting Search Engine Harvester Passes...")
-            queries_to_run = SEED_QUERIES[:max_passes]
+            queries_to_run = range(min(max_passes, len(SEED_QUERIES)))
 
-            for i, q_def in enumerate(queries_to_run):
+            for i in queries_to_run:
                 if stop_event and stop_event.is_set():
                     emit(f"[{run_id}] Crawl stopped by user.")
                     cancelled = True
                     break
 
                 elapsed = time.time() - start_time
-                if elapsed > time_budget_sec:
-                    emit(f"Time budget reached ({elapsed:.1f}s > {time_budget_sec}s). Stopping search pass.")
+                if elapsed > time_budget_sec * (0.60 if max_frontier_items else 1):
+                    emit(f"Search allocation reached ({elapsed:.1f}s). Stopping search pass.")
                     break
 
                 if streak_zero_count >= streak_limit:
-                    emit(f"Streak termination condition reached ({streak_zero_count} consecutive passes with 0 new entities).")
+                    emit(f"Switching to link discovery ({streak_zero_count} consecutive passes with 0 new entities).")
                     break
 
+                q_def = next_source("search", SEED_QUERIES, self.db_path)
                 q_type = q_def["type"]
                 query_str = q_def["q"]
                 category = q_def["category"]
@@ -213,13 +262,21 @@ class LeadDiscoveryCrawler:
                 set_progress(0.20 + 0.60 * ((i + 1) / max(len(queries_to_run), 1)), f"Search Pass {i+1}/{len(queries_to_run)}")
                 results = self.search_harvester.search_query(query_str, max_results=max_results_per_query)
 
+                if not results and getattr(self.search_harvester, "last_error", None):
+                    emit(f"Search failed ({self.search_harvester.last_error}), rotating sources.")
                 pass_new_entities = 0
 
                 for item in results:
                     discovered_url = item.get("href", "")
-                    if not discovered_url:
+                    if not discovered_url or is_excluded_domain(discovered_url):
+                        continue
+                    if q_type.startswith("linkedin") and not re.match(r"https?://([a-z]+\\.)?linkedin\\.com/(in|company)/", discovered_url):
+                        continue
+                    if q_type == "instagram" and "instagram.com/" not in discovered_url:
                         continue
 
+                    if not relevant_sector(f"{item.get('title', '')} {item.get('body', '')}"):
+                        continue
                     self.dedup.log_raw_entry(run_id, q_type, discovered_url, item)
 
                     # Queue target websites to frontier for deep crawl
@@ -236,7 +293,7 @@ class LeadDiscoveryCrawler:
                         if contact:
                             _, action = self.dedup.process_contact(contact, run_id, q_type)
                             total_contacts_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 pass_new_entities += 1
 
                     elif q_type == "instagram":
@@ -244,7 +301,7 @@ class LeadDiscoveryCrawler:
                         if contact:
                             _, action = self.dedup.process_contact(contact, run_id, q_type)
                             total_contacts_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 pass_new_entities += 1
 
                     elif q_type == "search_project":
@@ -252,7 +309,7 @@ class LeadDiscoveryCrawler:
                         if project:
                             _, action = self.dedup.process_project(project, run_id, q_type)
                             total_projects_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 pass_new_entities += 1
 
                     elif q_type == "search_web":
@@ -268,7 +325,7 @@ class LeadDiscoveryCrawler:
                             valid_parts = [p for p in title_parts if clean_entity_name(p).lower() not in GENERIC_TITLES and p.lower() not in GENERIC_TITLES]
                             raw_c_name = valid_parts[0] if valid_parts else title
                             c_name = clean_entity_name(raw_c_name)
-                            e_type = "office" if any(k in combined for k in ["معماری", "مشاور", "طراحی"]) else "contractor"
+                            e_type = category if category in ("office", "contractor", "student") else "individual"
                             if "/company/" in discovered_url.lower():
                                 e_type = "contractor" if any(k in combined for k in ["پیمانکار", "مجری", "سازه", "صنعتی", "تولید", "ساختمانی", "فولاد"]) else "office"
                             c = ContactEntity(
@@ -285,7 +342,7 @@ class LeadDiscoveryCrawler:
                             )
                             _, action = self.dedup.process_contact(c, run_id, q_type)
                             total_contacts_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 pass_new_entities += 1
 
                 if pass_new_entities == 0:
@@ -324,49 +381,57 @@ class LeadDiscoveryCrawler:
                         for c in f_contacts:
                             _, action = self.dedup.process_contact(c, run_id=run_id, source_type="web_frontier")
                             total_contacts_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 frontier_new += 1
                                 new_entities_this_run += 1
                         for pr in f_projects:
                             _, action = self.dedup.process_project(pr, run_id=run_id, source_type="web_frontier")
                             total_projects_discovered += 1
-                            if action in ("created_new", "merged_fuzzy"):
+                            if action == "created_new":
                                 frontier_new += 1
                                 new_entities_this_run += 1
 
                         # Queue high-value subpages (/contact, /about, /projects) to frontier at depth + 1
-                        if f_depth < 2 and f_sub_links:
+                        if f_depth < 4 and f_sub_links:
                             sub_items = [{
                                 "url": sl,
                                 "source_type": "web",
                                 "category": f_item.get("category", "general"),
                                 "depth": f_depth + 1,
-                            } for sl in f_sub_links[:5]]
+                            } for sl in f_sub_links[:100]]
                             add_frontier_urls(sub_items, self.db_path)
 
                         update_frontier_status(f_url, "visited", self.db_path)
-                    except Exception:
+                    except Exception as exc:
+                        emit(f"Frontier failed ({type(exc).__name__}): {f_url[:90]}")
                         update_frontier_status(f_url, "failed", self.db_path)
 
                 elif f_type == "telegram":
                     try:
                         posts, _ = self.telegram_scraper.fetch_channel_messages(f_url)
+                        if not posts:
+                            update_frontier_status(f_url, "failed", self.db_path)
+                            continue
                         for p in posts:
+                            if f_depth < 4:
+                                links = self.telegram_scraper.extract_frontier_links(p.get("text", ""))
+                                add_frontier_urls([dict(link, depth=f_depth+1) for link in links[:12]], self.db_path)
                             f_contacts, f_projects = self.telegram_scraper.extract_entities_and_projects(p)
                             for c in f_contacts:
                                 _, action = self.dedup.process_contact(c, run_id=run_id, source_type="tg_frontier")
                                 total_contacts_discovered += 1
-                                if action in ("created_new", "merged_fuzzy"):
+                                if action == "created_new":
                                     frontier_new += 1
                                     new_entities_this_run += 1
                             for pr in f_projects:
                                 _, action = self.dedup.process_project(pr, run_id=run_id, source_type="tg_frontier")
                                 total_projects_discovered += 1
-                                if action in ("created_new", "merged_fuzzy"):
+                                if action == "created_new":
                                     frontier_new += 1
                                     new_entities_this_run += 1
                         update_frontier_status(f_url, "visited", self.db_path)
-                    except Exception:
+                    except Exception as exc:
+                        emit(f"Frontier failed ({type(exc).__name__}): {f_url[:90]}")
                         update_frontier_status(f_url, "failed", self.db_path)
 
             emit(f"  Frontier pass completed -> +{frontier_new} new entities discovered from deep crawl")
@@ -403,7 +468,8 @@ class LeadDiscoveryCrawler:
         extraction, and deduplication logic, then re-export CSVs.
         """
         def emit(msg: str) -> None:
-            print(msg)
+            if not log_fn:
+                print(msg)
             if log_fn:
                 try:
                     log_fn(msg)

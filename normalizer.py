@@ -84,6 +84,9 @@ def normalize_single_phone(phone: str) -> str:
     if not clean_digits:
         return ""
 
+    if has_plus and not clean_digits.startswith("98") and 8 <= len(clean_digits) <= 15:
+        return "+" + clean_digits
+
     # Iranian country code handling: 0098... or 98...
     if clean_digits.startswith('0098'):
         clean_digits = clean_digits[4:]
@@ -377,6 +380,11 @@ def normalize_city(city: Optional[str]) -> str:
         return "Isfahan"
     c_lower = c.lower()
 
+    from harvesters.markets import MARKETS
+    for name, variants in MARKETS.items():
+        if any(re.search(rf'\b{re.escape(normalize_persian_text(v).lower())}\b', c_lower)
+               for v in [name, *variants]):
+            return name
     for canon_name, aliases in CITY_MAPPINGS:
         for alias in aliases:
             # Word boundary check for both Latin and Persian to prevent nisba surnames (e.g. Yazdani -> Yazd)

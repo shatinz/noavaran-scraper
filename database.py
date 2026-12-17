@@ -323,6 +323,11 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
     """)
 
     cur.execute("""
+    CREATE TABLE IF NOT EXISTS crawl_state (
+        name TEXT PRIMARY KEY, position INTEGER NOT NULL
+    )
+    """)
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS frontier (
         url TEXT PRIMARY KEY,
         source_type TEXT NOT NULL,
@@ -692,10 +697,33 @@ def add_frontier_urls(urls: List[Dict[str, Any]], db_path: str = DEFAULT_DB_PATH
     return added
 
 
+def next_source(name, sources, db_path):
+    """Advance only when a source is actually scheduled, including across restarts."""
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT position FROM crawl_state WHERE name=?", (name,)).fetchone()
+            index = row[0] if row else 0
+            conn.execute("INSERT OR REPLACE INTO crawl_state VALUES (?, ?)", (name, index + 1))
+            return sources[index % len(sources)]
+    finally:
+        conn.close()
+
+
 def get_pending_frontier(limit: int = 10, db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     conn = get_connection(db_path)
     cur = conn.cursor()
-    cur.execute("SELECT * FROM frontier WHERE status = 'pending' ORDER BY depth ASC LIMIT ?", (limit,))
+    # Interleave depths so new search results cannot starve nested pages.
+    cur.execute("""
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY depth ORDER BY COALESCE(visited_at, discovered_at), rowid
+        ) AS turn FROM frontier
+        WHERE status = 'pending'
+           OR (status = 'failed' AND julianday(visited_at) <= julianday(?) - 1.0/24)
+           OR (status = 'visited' AND julianday(visited_at) <= julianday(?) - 14)
+        ORDER BY turn, COALESCE(visited_at, discovered_at), depth LIMIT ?
+    """, (datetime.now().isoformat(), datetime.now().isoformat(), limit))
     rows = cur.fetchall()
     results = [dict(r) for r in rows]
     conn.close()

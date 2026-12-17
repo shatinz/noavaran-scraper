@@ -124,14 +124,16 @@ def extract_phones(text: str) -> List[str]:
     if not text:
         return []
     clean_text = normalize_digits(text)
-    candidates = PHONE_REGEX.findall(clean_text)
+    # Consume international numbers first to avoid inventing Iranian local numbers.
+    international = re.compile(r"(?<!\d)\+(?:971|964|968|974|965|994|374|993|90|92|93)(?:[ ()\-]*\d){7,10}(?!\d)")
+    candidates = international.findall(clean_text) + PHONE_REGEX.findall(international.sub(" ", clean_text))
     results = []
     seen = set()
     for c in candidates:
         norm = normalize_phone(c)
         for sub_n in norm.split('; '):
             sub_n = sub_n.strip()
-            if sub_n and len(sub_n) in (11, 12, 13) and sub_n not in seen:
+            if sub_n and (sub_n.startswith("+") or len(sub_n) in (11, 12, 13)) and sub_n not in seen:
                 seen.add(sub_n)
                 results.append(sub_n)
     return results
@@ -173,8 +175,8 @@ PROJECT_KEYWORDS = [
 ]
 
 ROLE_KEYWORDS = {
-    'office': ['دفتر معماری', 'مهندسین مشاور', 'استودیو معماری', 'آتلیه معماری', 'شرکت معماری', 'طراحی نما'],
-    'contractor': ['پیمانکار', 'مجری ذیصلاح', 'اجرای ساختمان', 'پیمانکاری', 'سازه', 'نصاب نما', 'پیمانکار نما'],
+    'office': ['architect', 'consultancy', 'engineering consultant', 'interior design', 'مكتب هندسي', 'دفتر معماری', 'مهندسین مشاور', 'استودیو معماری', 'آتلیه معماری', 'شرکت معماری', 'طراحی نما'],
+    'contractor': ['contractor', 'construction', 'glazing', 'developer', 'مقاولات', 'واجهات', 'پیمانکار', 'مجری ذیصلاح', 'اجرای ساختمان', 'پیمانکاری', 'سازه', 'نصاب نما', 'پیمانکار نما'],
     'student': ['دانشجو', 'دانشجوی معماری', 'دانشجوی کارشناسی', 'دانشجوی ارشد', 'دانشکده معماری', 'انجمن علمی معماری'],
 }
 
@@ -208,6 +210,18 @@ def extract_social_handles(text: str) -> List[str]:
             seen.add(handle)
             results.append(handle)
     return results
+
+
+SECTOR_PATTERN = re.compile(
+    r"معمار|عمران|ساختم|پیمانکار|ساخت و ساز|برج|مجتمع|پروژه|پنجره|نما[ی ]|سازه|مهندسین مشاور|طراحی داخلی|"
+    r"architect|civil engineer|facade|façade|construction|glazing|curtain wall|real estate|"
+    r"interior design|fit.out|alumini?um|contractor|building envelope|mimarl|inşaat|"
+    r"مقاولات|هندسي|واجهات|زجاج|عقاري", re.I
+)
+
+
+def relevant_sector(text):
+    return bool(SECTOR_PATTERN.search(normalize_persian_text(text)))
 
 
 def detect_entity_type(text: str) -> str:

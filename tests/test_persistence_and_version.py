@@ -21,10 +21,10 @@ from database import (
 from models import ContactEntity, ActiveProject
 
 
-def test_version_bump_to_2_2_2():
-    """Verify application version is bumped to 2.2.2."""
-    assert updater.CURRENT_VERSION == "2.2.2"
-    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 2, 2)
+def test_version_bump_to_2_3_0():
+    """Verify application version is bumped to 2.3.0."""
+    assert updater.CURRENT_VERSION == "2.3.0"
+    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 3, 0)
     assert updater.parse_version(updater.CURRENT_VERSION) > updater.parse_version("2.2.0")
 
 

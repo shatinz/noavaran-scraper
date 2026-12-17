@@ -1,4 +1,6 @@
-import os
+import ipaddress
+import socket
+from urllib.parse import unquote, urldefrag
 import re
 import requests
 from bs4 import BeautifulSoup
@@ -13,6 +15,7 @@ from harvesters.text_parser import (
     extract_emails,
     extract_social_handles,
     detect_entity_type,
+    relevant_sector,
     extract_architects,
     extract_contractors,
     is_excluded_domain,
@@ -25,7 +28,7 @@ HEADERS = {
 }
 
 GENERIC_PAGE_TITLES = {
-    'contact us', 'about us', 'home', 'main', 'صفحه اصلی', 'درباره ما', 'تماس با ما',
+    'contact', 'about', 'contact us', 'about us', 'home', 'main', 'صفحه اصلی', 'درباره ما', 'تماس با ما',
     'صفحه نخست', 'وب سایت رسمی', 'وب‌سایت رسمی', 'پروژه ها', 'پروژه‌ها', 'نمونه کار'
 }
 
@@ -35,25 +38,70 @@ class TargetedWebExtractor:
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self.timeout = timeout
-        proxy_url = os.environ.get("HTTP_PROXY") or "http://127.0.0.1:10808"
-        try:
-            r = requests.get(proxy_url, timeout=0.5)
-            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
-        except Exception:
-            pass
 
-    def fetch_and_prune(self, url: str) -> Optional[str]:
-        """Fetch web page and strip scripts, styles, and navigational chrome."""
-        try:
-            resp = self.session.get(url, timeout=self.timeout)
-            if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", ""):
-                return None
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer", "svg", "noscript", "iframe"]):
-                tag.decompose()
-            return soup.get_text(separator=" ", strip=True)
-        except Exception:
-            return None
+    def fetch_page(self, url):
+        for _ in range(5):
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.port not in (None, 80, 443):
+                raise ValueError("Invalid public website URL")
+            if any(not ipaddress.ip_address(addr[4][0]).is_global
+                   for addr in socket.getaddrinfo(parsed.hostname, None)):
+                raise ValueError("Non-public destination")
+            with self.session.get(url, timeout=self.timeout, stream=True, allow_redirects=False) as resp:
+                if resp.is_redirect:
+                    url = urljoin(url, resp.headers["Location"])
+                    continue
+                resp.raise_for_status()
+                if "html" not in resp.headers.get("Content-Type", "").lower():
+                    return url, None
+                data = bytearray()
+                for block in resp.iter_content(65536):
+                    data.extend(block)
+                    if len(data) >= 5_000_000:
+                        break
+                return url, BeautifulSoup(bytes(data), "html.parser")
+        raise ValueError("Too many redirects")
+
+    @staticmethod
+    def related_links(soup, base):
+        links = {}
+        host = urlparse(base).hostname
+        if host == "www.archdaily.com" and urlparse(base).path.rstrip("/") == "/office":
+            regional = re.compile(r"\b(iran|tehran|isfahan|shiraz|dubai|emirates|baghdad|iraq|istanbul|ankara|baku|doha|kuwait|muscat|yerevan|karachi)\b", re.I)
+            return list(dict.fromkeys(urljoin(base, a["href"]) for a in soup.select('a[href^="/office/"]')
+                                      if regional.search(a["href"])))[:100]
+        if host == "www.caoi.ir" and urlparse(base).path.endswith("/firms.html"):
+            return list(dict.fromkeys(urljoin(base, a["href"]) for a in soup.select('a[href^="/en/firm/"]')))[:100]
+        for a in soup.select("a[href]"):
+            try:
+                url = urldefrag(urljoin(base, a["href"].strip()))[0]
+                parsed = urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or url == base or is_excluded_domain(url):
+                    continue
+                if re.search(r"\.(pdf|zip|png|jpe?g|mp4|svg|exe)$", parsed.path, re.I):
+                    continue
+                label = (a.get_text(" ", strip=True) + " " + a.get("title", "")).strip().lower()
+                hint = unquote(parsed.path).lower() + " " + label
+                if parsed.hostname != host:
+                    if parsed.hostname.removeprefix("www.") in {"instagram.com", "linkedin.com", "facebook.com", "twitter.com", "x.com", "youtube.com"}:
+                        continue
+                    directory = host in ("www.archdaily.com", "archdaily.com", "www.caoi.ir", "caoi.ir")
+                    official_site = directory and label.rstrip("/") in (url.lower().rstrip("/"), parsed.hostname)
+                    if not official_site and not re.search(r"architect|contractor|engineer|official website|visit website|وب سایت|معمار|پیمانکار", label):
+                        continue
+                    rank = 1
+                elif re.search(r"contact|تماس|اتصل|iletişim", hint):
+                    rank = 0
+                elif re.search(r"team|member|office|profile|architect|partner|company|about|firm|اعضا|دفتر|معمار|درباره|شرکت", hint):
+                    rank = 2
+                elif re.search(r"project|portfolio|next|پروژه|بعدی|مشاريع", hint):
+                    rank = 3
+                else:
+                    continue
+                links[url] = rank
+            except ValueError:
+                continue
+        return sorted(links, key=links.get)[:15]
 
     def extract_from_website(self, base_url: str) -> Tuple[List[ContactEntity], List[ActiveProject], List[str]]:
         """
@@ -67,10 +115,28 @@ class TargetedWebExtractor:
         if is_excluded_domain(base_url):
             return [], [], []
 
-        text = self.fetch_and_prune(base_url)
-        if not text:
+        base_url, soup = self.fetch_page(base_url)
+        if soup is None or is_excluded_domain(base_url):
             return [], [], []
-
+        for tag in soup(["script", "style", "svg", "noscript", "iframe"]):
+            tag.decompose()
+        if urlparse(base_url).hostname in ("www.caoi.ir", "caoi.ir"):
+            if urlparse(base_url).path.endswith("/firms.html"):
+                return [], [], self.related_links(soup, base_url)
+            article = soup.select_one(".item-page")
+            if not article or "/en/firm/" not in urlparse(base_url).path:
+                return [], [], []
+            # Isolate each firm's details from shared directory contacts.
+            if soup.title:
+                article.insert(0, soup.title.extract())
+            soup = article
+        discovered_urls = self.related_links(soup, base_url)
+        fields = [a["href"].split(":", 1)[1].split("?")[0] for a in soup.select('a[href^="tel:"], a[href^="mailto:"]')]
+        text = " ".join([soup.get_text(" ", strip=True), *fields])
+        if not text or urlparse(base_url).hostname in ("www.archdaily.com", "archdaily.com"):
+            return [], [], discovered_urls
+        if not relevant_sector(text + " " + urlparse(base_url).hostname):
+            return [], [], discovered_urls
         geo_tier = classify_geography(text)
         city = "Isfahan" if geo_tier == "isfahan" else normalize_city(text)
 
@@ -81,26 +147,11 @@ class TargetedWebExtractor:
         domain = urlparse(base_url).netloc
         comp_name = domain.replace("www.", "").split(".")[0].title()
 
-        try:
-            r = self.session.get(base_url, timeout=self.timeout)
-            s = BeautifulSoup(r.text, "html.parser")
-            t_tag = s.find("title")
-            if t_tag:
-                title_clean = clean_entity_name(t_tag.get_text(strip=True))
-                title_parts = [p.strip() for p in re.split(r'[-–|]', title_clean) if p.strip()]
-                valid_parts = [p for p in title_parts if p.lower() not in GENERIC_PAGE_TITLES]
-                if valid_parts:
-                    comp_name = valid_parts[0]
-
-            for a in s.find_all("a", href=True):
-                href = a["href"].lower()
-                if any(k in href for k in ["contact", "about", "project", "portfolio", "تماس", "درباره", "پروژه"]):
-                    full_link = urljoin(base_url, a["href"])
-                    if full_link not in discovered_urls and urlparse(full_link).netloc == domain:
-                        if not is_excluded_domain(full_link):
-                            discovered_urls.append(full_link)
-        except Exception:
-            pass
+        if soup.title:
+            parts = re.split(r'[-–|]', soup.title.get_text(strip=True))
+            names = [part.strip() for part in parts if part.strip() and part.strip().lower() not in GENERIC_PAGE_TITLES]
+            if names:
+                comp_name = clean_entity_name(names[0]) or comp_name
 
         # Exclude non-entities, encyclopedia articles, and commercial database titles
         EXCLUDED_COMP_NAMES = {'کارفرما', 'پیمانکار', 'طراح', 'دانشنامه', 'ویکی پدیا', 'ویکی‌پدیا', 'بانک اطلاعات'}
@@ -112,7 +163,7 @@ class TargetedWebExtractor:
         if is_bad_name:
             return [], [], discovered_urls
 
-        entity_type = detect_entity_type(text)
+        entity_type = detect_entity_type(text + " " + domain)
         admit_contact, _ = should_admit_entity(entity_type, geo_tier, text)
 
         if admit_contact and (phones or emails or handles):

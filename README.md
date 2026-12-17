@@ -4,8 +4,15 @@
 
 ![Python](https://img.shields.io/badge/Python-3.14-blue.svg)
 ![Architecture](https://img.shields.io/badge/Architecture-Heuristic%20Zero--Token-emerald.svg)
-![Tests](https://img.shields.io/badge/Tests-39%20Passing-success.svg)
 ![License](https://img.shields.io/badge/License-Proprietary-red.svg)
+
+### Windows v2.3.0
+
+Start Scraper runs continuously by default while the application is open. Uncheck Continuous for one cycle. Stop interrupts the delay between cycles. A request already in progress can finish first. The command line `run` still runs one cycle.
+
+Search and Telegram positions persist in SQLite. Empty searches switch to the link queue. Each cycle reserves time for queued pages, with a four-hop limit. Failed pages become eligible after an hour and successful pages after 14 days. Idle cycles wait up to five minutes. Network availability and public source coverage determine how many new contacts can be found. Review candidate details before outreach.
+
+Build the updater asset with `python -m PyInstaller --noconfirm NoavaranScraper.spec`. Publish the resulting NoavaranScraper.exe on GitHub Releases. The executable excludes the development database.
 
 ---
 
@@ -86,7 +93,7 @@ graph TD
 | :--- | :--- | :--- |
 | **Isfahan** | **Exhaustive Sweep** | Every architectural office, contractor, student, and active project is admitted with **zero filtering**. |
 | **Other Iranian Cities** | **Strict Quality Gating** | • **Active Projects**: Admitted ONLY if large-scale/big-span (towers, hospitals, malls, civic complexes, $\ge 7$ floors or $\ge 3000\,\text{m}^2$).<br>• **Offices & Contractors**: All admitted.<br>• **Students**: Admitted ONLY if top-tier (see filter below). |
-| **International** | **Opportunistic** | Admitted only if high-intent facade/architecture consulting firms (Dubai/UAE, Muscat, Doha, Europe). |
+| **International** | **Regional** | Firms, architecture and civil engineering professionals, including graduates. |
 
 ### Concrete "Best" Filter for Non-Isfahan Architecture Students
 Students outside Isfahan are admitted if and only if they match at least one verified qualification marker:
@@ -193,7 +200,7 @@ The application is packaged as a standalone Windows `.exe` (`dist/NoavaranScrape
 
 The desktop application includes 5 comprehensive functional views:
 1. **🚀 Crawl Dashboard & Controls (کنترل پویشگر)**:
-   - Configurable parameters (Max passes, streak termination, time budget, Telegram channels, results per query, frontier limit).
+   - Configurable parameters (Max passes, empty searches before switching to queued links, time budget, Telegram channels, results per query, frontier limit).
    - Start / Stop controls with background worker thread and thread-safe cancellation.
    - Real-time animated progress bar and live status updates.
    - Live colorized console output with auto-scroll, clear, and copy-to-clipboard tools.
