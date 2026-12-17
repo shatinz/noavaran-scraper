@@ -339,6 +339,25 @@ def test_ui_clipboard_copy_actions(tk_root, temp_ui_db):
     assert "مهستان" in copied
 
 
+def test_stop_then_restart(tk_root, temp_ui_db, monkeypatch):
+    from unittest.mock import Mock
+    worker = Mock()
+    worker.run_continuously.return_value = dict(cancelled=True)
+    monkeypatch.setattr("ui.LeadDiscoveryCrawler", lambda path: worker)
+    monkeypatch.setattr("ui.messagebox.showinfo", lambda *args: None)
+    app = ScraperApp(tk_root, db_path=temp_ui_db)
+    for _ in range(2):
+        app._on_start_crawler()
+        assert app.is_busy and not app.stop_event.is_set()
+        app._on_stop_crawler()
+        app.worker_thread.join(timeout=2)
+        tk_root.after_cancel(app._poll_job)
+        app._poll_queue()
+        assert not app.is_busy
+    assert worker.run_continuously.call_count == 2
+    app.close()
+
+
 def test_ui_graceful_close(tk_root, temp_ui_db):
     """Verify close cancels pending timer jobs and tears down widgets without errors."""
     app = ScraperApp(tk_root, db_path=temp_ui_db)

@@ -213,6 +213,7 @@ class ScraperApp:
         # Worker thread & communication queue
         self.worker_thread: Optional[threading.Thread] = None
         self.stop_event = threading.Event()
+        self._closing = False
         self.msg_queue: queue.Queue = queue.Queue()
         self.is_busy = False
 
@@ -2410,7 +2411,7 @@ class ScraperApp:
         self.worker_thread.start()
 
     def _poll_queue(self):
-        if self.stop_event.is_set():
+        if self._closing:
             return
         try:
             if not self.root.winfo_exists():
@@ -2525,7 +2526,7 @@ class ScraperApp:
         except queue.Empty:
             pass
         finally:
-            if not self.stop_event.is_set():
+            if not self._closing:
                 try:
                     if self.root.winfo_exists():
                         self._poll_job = self.root.after(50, self._poll_queue)
@@ -2628,6 +2629,7 @@ class ScraperApp:
             messagebox.showerror("خطا", f"امکان باز کردن فایل وجود ندارد: {e}")
 
     def close(self):
+        self._closing = True
         checkpoint_db(self.db_path)
         self.stop_event.set()
         if hasattr(self, "_poll_job") and self._poll_job:
