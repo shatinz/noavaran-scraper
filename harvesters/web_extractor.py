@@ -120,6 +120,7 @@ class TargetedWebExtractor:
             return [], [], []
         for tag in soup(["script", "style", "svg", "noscript", "iframe"]):
             tag.decompose()
+        directory_fields = {}
         if urlparse(base_url).hostname in ("www.caoi.ir", "caoi.ir"):
             if urlparse(base_url).path.endswith("/firms.html"):
                 return [], [], self.related_links(soup, base_url)
@@ -130,6 +131,10 @@ class TargetedWebExtractor:
             if soup.title:
                 article.insert(0, soup.title.extract())
             soup = article
+            for heading in article.select("h4"):
+                field = heading.find_next_sibling("div", class_="sppb-addon-text")
+                if field:
+                    directory_fields[heading.get_text(strip=True).lower()] = field.get_text(" ; ", strip=True)
         discovered_urls = self.related_links(soup, base_url)
         fields = [a["href"].split(":", 1)[1].split("?")[0] for a in soup.select('a[href^="tel:"], a[href^="mailto:"]')]
         text = " ".join([soup.get_text(" ", strip=True), *fields])
@@ -143,6 +148,16 @@ class TargetedWebExtractor:
         phones = extract_phones(text)
         emails = extract_emails(text)
         handles = extract_social_handles(text)
+        if directory_fields:
+            # Project locations, dates and dimensions are not office contact details.
+            city = normalize_city(directory_fields.get("address", "").replace(";", " "))
+            tel = directory_fields.get("tel", "")
+            tel = re.sub(r"(?:\+98|0098)[\s-]*(?:\(0\)|0)?[\s-]*", "0", tel)
+            tel = re.sub(r"[()\s.-]", "", tel)
+            phones = extract_phones(tel)
+            if phones and phones[0].startswith("021") and city == "Isfahan":
+                city = "Tehran"
+            handles = extract_social_handles(" ".join(directory_fields.values()))
 
         domain = urlparse(base_url).netloc
         comp_name = domain.replace("www.", "").split(".")[0].title()
@@ -164,6 +179,8 @@ class TargetedWebExtractor:
             return [], [], discovered_urls
 
         entity_type = detect_entity_type(text + " " + domain)
+        if directory_fields:
+            entity_type = "office"
         admit_contact, _ = should_admit_entity(entity_type, geo_tier, text)
 
         if admit_contact and (phones or emails or handles):

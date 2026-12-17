@@ -83,13 +83,17 @@ def test_directory_isolation(bot):
     url = "https://www.caoi.ir/en/firm/test.html"
     page = BeautifulSoup("""
         <title>Quartz Architects - Contemporary Architecture of Iran</title>
-        <div class="item-page">Tehran info@quartz.example
+        <div class="item-page">Dubai project 09123333333 info@quartz.example
+        <h4>Address</h4><div class="sppb-addon-text">Tehran</div>
+        <h4>Tel</h4><div class="sppb-addon-text">+98 (0)21 - 22223333</div>
         <a href="https://quartz.example/">quartz.example</a></div>
         <footer>shared@directory.example</footer>""", "html.parser")
     bot.web_extractor.fetch_page = lambda _: (url, page)
     contacts, _, links = bot.web_extractor.extract_from_website(url)
     assert links == ["https://quartz.example/"]
     assert contacts[0].email == "info@quartz.example"
+    assert contacts[0].phone == "02122223333"
+    assert contacts[0].city == "Tehran"
 
 
 def test_unrelated_result_and_generic_title(bot):
