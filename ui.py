@@ -13,7 +13,6 @@ from typing import Optional, List, Dict, Any
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
-from PIL import Image, ImageTk
 
 # Enable high DPI awareness on Windows if possible
 try:
@@ -461,11 +460,8 @@ class ScraperApp:
         for lp in logo_candidates:
             if os.path.exists(lp):
                 try:
-                    img = Image.open(lp)
-                    target_h = 48
-                    target_w = int(img.width * (target_h / img.height))
-                    img_res = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                    self._logo_photo = ImageTk.PhotoImage(img_res)
+                    img = tk.PhotoImage(master=self.root, file=lp)
+                    self._logo_photo = img.subsample(max(1, round(img.height() / 48)))
                     break
                 except Exception:
                     pass

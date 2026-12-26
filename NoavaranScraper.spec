@@ -24,7 +24,6 @@ packages_to_collect = [
     'certifi',
     'bs4',
     'requests',
-    'PIL',
 ]
 
 for pkg in packages_to_collect:
@@ -42,7 +41,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['PIL'],
     noarchive=False,
     optimize=0,
 )
