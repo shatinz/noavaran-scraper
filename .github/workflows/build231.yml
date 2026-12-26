@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f4203d7be41b7076b76d6dd5eb1d6d263168dc7e
+          ref: 73ca56a668fe169307438cbac04cb47a79c50a7d
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -27,7 +27,7 @@ jobs:
               return p.stdout
           run(sys.executable,"-m","venv","env")
           py="env/Scripts/python.exe"
-          run(py,"-m","pip","install","--only-binary=:all:","-r","requirements.txt","pillow","pyinstaller","requests>=2.33.0","urllib3>=2.8.0","certifi>=2026.10.18","idna>=3.15","soupsieve>=4.0.0")
+          run(py,"-m","pip","install","--only-binary=:all:","-r","requirements.txt","pyinstaller","requests>=2.33.0","urllib3>=2.8.0","certifi>=2026.10.18","idna>=3.15","soupsieve>=4.0.0")
           run(py,"-m","pip","check")
           pathlib.Path("packages.txt").write_bytes(run(py,"-m","pip","freeze","--exclude-editable"))
           run(py,"-m","pytest","-q","--tb=short")
@@ -42,7 +42,7 @@ jobs:
           for args in (["pip","install","pip-audit"],["pip_audit","-r","packages.txt","--no-deps","--disable-pip","--progress-spinner","off"]):
               p=subprocess.run([sys.executable,"-m",*args],stdin=subprocess.DEVNULL,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=180)
               print(p.stdout.decode(errors="replace")[-2400:],p.stderr.decode(errors="replace")[-800:])
-              if args[0]=="pip":p.check_returncode()
+              p.check_returncode()
       - name: Stage installer for manual verification
         shell: python
         env:
@@ -52,5 +52,5 @@ jobs:
           def gh(*args):
               return subprocess.run(["gh",*args],stdin=subprocess.DEVNULL,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=150,check=True).stdout
           d=json.loads(gh("api","repos/shatinz/noavaran-scraper/releases/498390231"))
-          assert d["draft"] and d["prerelease"] and d["target_commitish"]=="f4203d7be41b7076b76d6dd5eb1d6d263168dc7e"
-          gh("release","upload","v2.3.1","NoavaranScraper-Setup-2.3.1.exe")
+          assert d["draft"] and d["prerelease"] and d["target_commitish"]=="73ca56a668fe169307438cbac04cb47a79c50a7d"
+          gh("release","upload","v2.3.1","--clobber","NoavaranScraper-Setup-2.3.1.exe")
