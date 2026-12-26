@@ -278,9 +278,20 @@ def test_crawler_imports_and_uses_normalize_city():
     assert crawler.normalize_city("دفتر معماری در شیراز") == "Shiraz"
 
 
-def test_autorun_functions():
+def test_autorun_functions(monkeypatch, request):
     """Verify autorun module reports status and toggles cleanly."""
     import autorun
+    import winreg
+    import uuid
+    # Never change a user's real login preferences during testing.
+    path = "Software\\NoavaranTest-" + uuid.uuid4().hex
+    monkeypatch.setattr(autorun, "REG_KEY_PATH", path)
+    def cleanup():
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+        except FileNotFoundError:
+            pass
+    request.addfinalizer(cleanup)
     info = autorun.get_autorun_info()
     assert isinstance(info, dict)
     assert "supported" in info

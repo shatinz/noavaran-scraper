@@ -53,7 +53,9 @@ def set_autorun(enable: bool, auto_crawl: bool = True) -> Tuple[bool, str]:
 
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY_PATH, 0, winreg.KEY_ALL_ACCESS) as key:
+        if not enable and not is_autorun_enabled():
+            return True, "اجرای خودکار در ویندوز غیرفعال است."
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REG_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enable:
                 cmd = _get_executable_command(auto_crawl=auto_crawl)
                 winreg.SetValueEx(key, APP_REG_NAME, 0, winreg.REG_SZ, cmd)
