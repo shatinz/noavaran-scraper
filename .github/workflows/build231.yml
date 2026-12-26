@@ -1,0 +1,56 @@
+name: Build recovery installer in isolation
+on:
+  push:
+    branches: [codex/build-recovery-231]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d2c9c5404cadfc0c8703c0c5b87b6fd36c2ec21f
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Test and build
+        shell: python
+        run: |
+          import subprocess,sys,os,pathlib,hashlib
+          def run(*args,timeout=240):
+              p=subprocess.run(args,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+              print(p.stdout.decode(errors="replace")[-3000:],p.stderr.decode(errors="replace")[-1600:])
+              p.check_returncode()
+              return p.stdout
+          run(sys.executable,"-m","venv","env")
+          py="env/Scripts/python.exe"
+          run(py,"-m","pip","install","--only-binary=:all:","-r","requirements.txt","pillow","pyinstaller","requests>=2.33.0","urllib3>=2.8.0","certifi>=2026.10.18","idna>=3.15","soupsieve>=4.0.0")
+          run(py,"-m","pip","check")
+          pathlib.Path("packages.txt").write_bytes(run(py,"-m","pip","freeze","--exclude-editable"))
+          run(py,"-m","pytest","-q","--tb=short")
+          run(py,"-m","PyInstaller","--noconfirm","NoavaranScraper.spec",timeout=400)
+          out=pathlib.Path("dist/NoavaranScraper.exe")
+          out.rename("NoavaranScraper-Setup-2.3.1.exe")
+          print("Verified build SHA256",hashlib.sha256(pathlib.Path("NoavaranScraper-Setup-2.3.1.exe").read_bytes()).hexdigest())
+      - name: Scan installed dependency versions
+        shell: python
+        run: |
+          import sys,subprocess
+          for args in (["pip","install","pip-audit"],["pip_audit","-r","packages.txt","--no-deps","--disable-pip","--progress-spinner","off"]):
+              p=subprocess.run([sys.executable,"-m",*args],stdin=subprocess.DEVNULL,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=180)
+              print(p.stdout.decode(errors="replace")[-2400:],p.stderr.decode(errors="replace")[-800:])
+              if args[0]=="pip":p.check_returncode()
+      - name: Stage installer for manual verification
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import subprocess,json
+          def gh(*args):
+              return subprocess.run(["gh",*args],stdin=subprocess.DEVNULL,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=150,check=True).stdout
+          d=json.loads(gh("api","repos/shatinz/noavaran-scraper/releases/498390231"))
+          assert d["draft"] and d["prerelease"] and d["target_commitish"]=="d2c9c5404cadfc0c8703c0c5b87b6fd36c2ec21f"
+          gh("release","upload","v2.3.1","NoavaranScraper-Setup-2.3.1.exe")
