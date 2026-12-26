@@ -5,7 +5,7 @@ import uuid
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime
 
-import shutil
+from persistence import recover_missing, snapshot
 import tempfile
 
 from normalizer import (
@@ -135,10 +135,10 @@ def seed_database_if_needed(target_db: str) -> None:
         if seed_path and os.path.exists(seed_path) and os.path.getsize(seed_path) > 0 and os.path.abspath(seed_path) != target_abs:
             try:
                 os.makedirs(os.path.dirname(target_abs), exist_ok=True)
-                shutil.copy2(seed_path, target_abs)
+                snapshot(seed_path, target_abs, restore=True)
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                raise RuntimeError(f"Unable to recover existing database {seed_path}") from exc
 
 
 def sync_legacy_db_if_present(target_db: str) -> None:
@@ -207,24 +207,11 @@ def backup_database_for_update(db_path: str = DEFAULT_DB_PATH, max_backups: int 
         backups_dir = os.path.join(os.path.dirname(db_abs), "backups")
         os.makedirs(backups_dir, exist_ok=True)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_filename = f"scraper_cache_backup_{timestamp}.db"
         backup_path = os.path.join(backups_dir, backup_filename)
 
-        # Use sqlite3 online backup API for crash-safe, non-blocking copy
-        src_conn = sqlite3.connect(db_abs, timeout=15.0)
-        dst_conn = sqlite3.connect(backup_path, timeout=15.0)
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            try:
-                dst_conn.close()
-            except Exception:
-                pass
-            try:
-                src_conn.close()
-            except Exception:
-                pass
+        snapshot(db_abs, backup_path)
 
         # Rotate backups to keep only newest max_backups
         existing_backups = sorted(
@@ -261,8 +248,8 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
     if os.path.abspath(db_path) == os.path.abspath(DEFAULT_DB_PATH):
+        recover_missing(db_path)
         seed_database_if_needed(db_path)
-        sync_legacy_db_if_present(db_path)
     conn = get_connection(db_path)
     cur = conn.cursor()
 
@@ -449,6 +436,8 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
 
     conn.commit()
     conn.close()
+    if os.path.abspath(db_path) == os.path.abspath(DEFAULT_DB_PATH):
+        sync_legacy_db_if_present(db_path)
 
 
 def log_raw_record(run_id: str, source_type: str, source_url: str, payload: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> int:

@@ -1,7 +1,7 @@
 """
 Auto-Update Engine for Noavaran Scraper
 Connects to GitHub Releases API (shatinz/noavaran-scraper), checks for new releases,
-downloads updated binaries, and safely swaps executables on Windows using a detached runner.
+downloads updated binaries, and safely swaps executables on Windows without deleting installed or downloaded copies.
 """
 
 import os
@@ -12,6 +12,9 @@ import json
 import logging
 import subprocess
 import tempfile
+import hashlib
+import shutil
+from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, Callable
 import requests
 
@@ -19,7 +22,7 @@ from database import get_base_dir
 
 logger = logging.getLogger(__name__)
 
-CURRENT_VERSION = "2.3.0"
+CURRENT_VERSION = "2.3.1"
 GITHUB_REPO = "shatinz/noavaran-scraper"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -72,34 +75,13 @@ def check_for_updates(
             logger.info(f"Current version {current_version} is up to date (Latest: {latest_tag}).")
             return None
 
-        # Look for executable or distribution archive in release assets
         assets = release_data.get("assets", [])
-        download_url = None
-        asset_name = None
-        asset_size = 0
-
-        # Preference order: .exe first, then .zip
-        for asset in assets:
-            name = asset.get("name", "")
-            if name.lower().endswith(".exe"):
-                download_url = asset.get("browser_download_url")
-                asset_name = name
-                asset_size = asset.get("size", 0)
-                break
-
-        if not download_url:
-            for asset in assets:
-                name = asset.get("name", "")
-                if name.lower().endswith(".zip"):
-                    download_url = asset.get("browser_download_url")
-                    asset_name = name
-                    asset_size = asset.get("size", 0)
-                    break
-
-        # Fallback to source zipball if no prebuilt asset attached
-        if not download_url:
-            download_url = release_data.get("zipball_url")
-            asset_name = f"NoavaranScraper-{latest_tag}.zip"
+        asset = next((a for a in assets if a.get("name", "").lower() == "noavaranscraper.exe"), None)
+        if not asset or not asset.get("browser_download_url"):
+            return None
+        download_url = asset["browser_download_url"]
+        asset_name = asset["name"]
+        asset_size = asset.get("size", 0)
 
         return {
             "has_update": True,
@@ -110,6 +92,7 @@ def check_for_updates(
             "download_url": download_url,
             "asset_name": asset_name,
             "asset_size": asset_size,
+            "digest": asset.get("digest"),
             "published_at": release_data.get("published_at", "")
         }
 
@@ -125,49 +108,35 @@ def download_update(
     download_url: str,
     target_path: Optional[str] = None,
     progress_callback: Optional[Callable[[float, int, int], None]] = None,
-    timeout: Tuple[float, float] = (10.0, 60.0)
+    timeout: Tuple[float, float] = (10.0, 90.0),
+    expected_size: int = 0,
+    digest: Optional[str] = None,
 ) -> str:
-    """
-    Downloads the update package with streaming progress reporting.
-    Returns the absolute path to the downloaded file.
-    """
-    updates_dir = os.path.join(get_base_dir(), "updates")
-    os.makedirs(updates_dir, exist_ok=True)
-
+    """Only publish a complete, matching release asset to a fresh staging directory."""
+    if not digest or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) or expected_size <= 0:
+        raise ValueError("Missing executable size or checksum")
     if not target_path:
-        filename = download_url.split("/")[-1].split("?")[0] or "NoavaranScraper_update.exe"
-        target_path = os.path.join(updates_dir, filename)
-
-    part_path = target_path + ".part"
-
-    headers = {
-        "User-Agent": f"NoavaranScraper-Updater/{CURRENT_VERSION}"
-    }
-
-    response = requests.get(download_url, headers=headers, stream=True, timeout=timeout)
-    response.raise_for_status()
-
-    total_length = int(response.headers.get("content-length", 0))
-    downloaded = 0
-
-    with open(part_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=65536):
-            if chunk:
-                f.write(chunk)
-                downloaded += len(chunk)
-                if progress_callback and total_length > 0:
-                    percent = (downloaded / total_length) * 100.0
-                    progress_callback(percent, downloaded, total_length)
-
-    if os.path.exists(target_path):
-        try:
-            os.remove(target_path)
-        except OSError:
-            pass
-
-    os.replace(part_path, target_path)
-    logger.info(f"Update successfully downloaded to: {target_path}")
-    return target_path
+        folder = Path(get_base_dir()) / "updates"
+        folder.mkdir(parents=True, exist_ok=True)
+        target_path = Path(tempfile.mkdtemp(dir=folder)) / "NoavaranScraper.exe"
+    target = Path(target_path)
+    if target.exists():
+        raise FileExistsError(target)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as part:
+        temp = Path(part.name)
+    try:
+        with requests.get(download_url, stream=True, timeout=timeout) as response, temp.open("wb") as out:
+            response.raise_for_status()
+            for chunk in response.iter_content(65536):
+                out.write(chunk)
+                if progress_callback:
+                    progress_callback(100 * out.tell() / expected_size, out.tell(), expected_size)
+        if temp.stat().st_size != expected_size or _digest(temp) != digest[7:].lower():
+            raise ValueError("Incomplete or incorrect executable download")
+        temp.rename(target)
+        return str(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def get_app_state_path() -> str:
@@ -205,218 +174,92 @@ def record_app_launch(current_version: str = CURRENT_VERSION, current_exe: Optio
     if not current_exe:
         current_exe = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
     state = load_app_state()
+    state.pop("pending_delete_exe", None)
     state["current_version"] = current_version
     state["current_exe"] = os.path.abspath(current_exe)
     state["last_launched_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     save_app_state(state)
 
 
-def cleanup_previous_versions(
-    current_version: str = CURRENT_VERSION,
-    current_exe: Optional[str] = None,
-) -> Tuple[int, List[str]]:
-    """
-    Automatically cleans up previous versions and backup/temporary files:
-    1. Removes any previous version executable recorded in app_state.json if it differs from the current executable.
-    2. Deletes leftover .old, .old_version, .bak files and older version executables in the executable directory.
-    3. Cleans up staging update files (.part, old .exe/.zip) in the updates folder.
-    4. Ensures the existing current version is preserved and registered in app_state.json.
-    Returns (deleted_count, list_of_deleted_items).
-    """
-    deleted_items: List[str] = []
-
-    if not current_exe:
-        current_exe = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
-    current_exe_abs = os.path.normcase(os.path.abspath(current_exe))
-    is_frozen = getattr(sys, "frozen", False)
-    curr_v_tuple = parse_version(current_version)
-
-    # 1. Inspect app_state.json for previous version executable
-    state = load_app_state()
-    prev_exe = state.get("pending_delete_exe") or state.get("current_exe")
-    prev_version_str = state.get("current_version") or ""
-
-    if prev_exe and os.path.exists(prev_exe) and os.path.isfile(prev_exe):
-        prev_exe_abs = os.path.normcase(os.path.abspath(prev_exe))
-        # Ensure it is not the current executable and not python interpreter
-        if prev_exe_abs != current_exe_abs and not prev_exe_abs.endswith(("python.exe", "pythonw.exe")):
-            # Verify it is either explicitly marked for deletion or an older version
-            is_pending = bool(state.get("pending_delete_exe"))
-            is_older = prev_version_str and parse_version(prev_version_str) < curr_v_tuple
-            if is_pending or is_older:
-                try:
-                    os.remove(prev_exe)
-                    deleted_items.append(f"Old executable: {prev_exe}")
-                    logger.info(f"Deleted previous version executable: {prev_exe}")
-                except Exception as e:
-                    logger.warning(f"Could not delete previous executable {prev_exe}: {e}")
-
-    # Clear pending_delete_exe if processed or non-existent
-    if "pending_delete_exe" in state:
-        state.pop("pending_delete_exe", None)
-
-    # 2. Inspect current executable directory for old backups and previous version binaries
-    if is_frozen and os.path.isfile(current_exe):
-        exe_dir = os.path.dirname(os.path.abspath(current_exe))
-        try:
-            for fname in os.listdir(exe_dir):
-                fpath = os.path.join(exe_dir, fname)
-                if not os.path.isfile(fpath):
-                    continue
-                fpath_abs = os.path.normcase(os.path.abspath(fpath))
-                if fpath_abs == current_exe_abs:
-                    continue  # Keep the existing current version!
-
-                fname_lower = fname.lower()
-
-                # A. Old update backups or temporary swap files
-                if (
-                    fname_lower.endswith((".old", ".old_version", ".bak", ".prev_version", ".tmp"))
-                    and ("noavaran" in fname_lower or "update" in fname_lower)
-                ):
-                    try:
-                        os.remove(fpath)
-                        deleted_items.append(f"Backup file: {fname}")
-                    except Exception:
-                        pass
-                    continue
-
-                # B. Any sibling executable matching NoavaranScraper with older semantic version
-                if fname_lower.startswith("noavaran") and fname_lower.endswith(".exe"):
-                    match = re.search(r"v?(\d+\.\d+(\.\d+)?)", fname)
-                    if match:
-                        f_v = parse_version(match.group(1))
-                        if f_v < curr_v_tuple:
-                            try:
-                                os.remove(fpath)
-                                deleted_items.append(f"Older version: {fname}")
-                            except Exception:
-                                pass
-        except Exception as e:
-            logger.warning(f"Error scanning executable directory for old versions: {e}")
-
-    # 3. Clean up staging files in updates/ folder
-    updates_dir = os.path.join(get_base_dir(), "updates")
-    if os.path.exists(updates_dir):
-        try:
-            for item in os.listdir(updates_dir):
-                item_path = os.path.join(updates_dir, item)
-                if not os.path.isfile(item_path):
-                    continue
-                # Delete old downloaded executables, zips, part files, and batch scripts
-                if item.endswith((".part", ".bat", ".tmp")) or item.lower().startswith("noavaranscraper"):
-                    try:
-                        os.remove(item_path)
-                        deleted_items.append(f"Staged update file: {item}")
-                    except Exception:
-                        pass
-        except Exception as e:
-            logger.warning(f"Error cleaning updates staging directory: {e}")
-
-    # 4. Update app_state with current executable info
-    record_app_launch(current_version, current_exe)
-
-    return len(deleted_items), deleted_items
+def _digest(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def apply_update_and_restart(new_binary_path: str, target_exe_path: Optional[str] = None) -> bool:
-    """
-    Safely applies the update by executing a detached batch script on Windows that:
-    1. Checkpoints and safely backs up the database.
-    2. Records the old executable path for cleanup.
-    3. Waits for the current process (PID) to exit.
-    4. Swaps the executable and deletes the previous version.
-    5. Launches the newly updated executable.
-    6. Cleans up temporary update files and runner script.
-    """
-    if not os.path.exists(new_binary_path):
-        raise FileNotFoundError(f"Downloaded binary not found at: {new_binary_path}")
+def installed_path():
+    return Path(os.environ["LOCALAPPDATA"]) / "Programs" / "NoavaranScraper" / "NoavaranScraper.exe"
 
-    current_pid = os.getpid()
 
-    if getattr(sys, "frozen", False):
-        target_exe = target_exe_path or sys.executable
-    else:
-        # Development mode fallback
-        logger.info("Running in Python development environment. Cannot swap running Python interpreter.")
-        return False
-
-    # Safely checkpoint and backup database before update
+def _copy_verified(source, target):
+    """Stage beside the destination, so even a failed replace leaves it intact."""
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+        temp = Path(handle.name)
     try:
-        from database import checkpoint_db, backup_database_for_update, DEFAULT_DB_PATH
-        checkpoint_db(DEFAULT_DB_PATH)
-        backup_database_for_update(DEFAULT_DB_PATH)
-        logger.info("Database successfully checkpointed and backed up before update.")
-    except Exception as e:
-        logger.warning(f"Database pre-update backup warning: {e}")
+        shutil.copyfile(source, temp)
+        if _digest(source) != _digest(temp):
+            raise IOError("Executable copy verification failed")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
 
-    # Record state so that when the new version starts, it knows about the previous version
-    try:
-        state = load_app_state()
-        state["pending_delete_exe"] = os.path.abspath(target_exe)
-        state["last_version"] = CURRENT_VERSION
-        save_app_state(state)
-    except Exception:
-        pass
 
-    updates_dir = os.path.dirname(os.path.abspath(new_binary_path))
-    bat_path = os.path.join(updates_dir, "update_runner.bat")
+def install_binary(source, target, wait_seconds=0):
+    source, target = Path(source), Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if source.samefile(target) or _digest(source) == _digest(target):
+            return False
+        _copy_verified(target, target.with_suffix(".previous.exe"))
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            _copy_verified(source, target)
+            return True
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
 
-    # Construct atomic batch update runner
-    bat_content = f"""@echo off
-chcp 65001 >nul
-title Noavaran Scraper Auto-Updater
-echo ======================================================
-echo    Noavaran Panjereh - Updating Application...
-echo ======================================================
-echo Waiting for existing process (PID {current_pid}) to terminate...
-timeout /t 2 /nobreak >nul
 
-:WAIT_PID
-tasklist /fi "PID eq {current_pid}" | find "{current_pid}" >nul
-if %errorlevel% equ 0 (
-    timeout /t 1 /nobreak >nul
-    goto WAIT_PID
-)
-
-echo Removing previous version and swapping to new version...
-if exist "{target_exe}" (
-    move /y "{target_exe}" "{target_exe}.old_version" >nul 2>&1
-)
-
-copy /y "{new_binary_path}" "{target_exe}" >nul
-if %errorlevel% neq 0 (
-    echo Retrying file swap in 2 seconds...
-    timeout /t 2 /nobreak >nul
-    copy /y "{new_binary_path}" "{target_exe}" >nul
-)
-
-del /f /q "{target_exe}.old_version" >nul 2>&1
-del /f /q "{target_exe}.bak" >nul 2>&1
-
-echo Starting updated application...
-start "" "{target_exe}"
-
-echo Cleaning up temporary update files...
-del /f /q "{new_binary_path}" >nul 2>&1
-del /f /q "{updates_dir}\\*.part" >nul 2>&1
-(goto) 2>nul & del "%~f0"
-"""
-
-    with open(bat_path, "w", encoding="utf-8") as f:
-        f.write(bat_content)
-
-    # Launch batch runner detached from current process tree
-    creation_flags = 0
-    if sys.platform == "win32":
-        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-
-    subprocess.Popen(
-        ["cmd.exe", "/c", bat_path],
-        creationflags=creation_flags,
-        close_fds=True,
-        shell=False
+def launch_binary(path, *args):
+    # An independent one-file process must unpack into its own PyInstaller directory.
+    return subprocess.Popen(
+        [str(path), *args], cwd=str(Path(path).parent),
+        env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True,
     )
 
-    logger.info("Update runner spawned. Exiting current process for swap.")
-    sys.exit(0)
+
+def install_and_launch():
+    """Called by the new, already running application. Never move the running image."""
+    from database import backup_database_for_update, DEFAULT_DB_PATH
+    target = installed_path()
+    source = Path(sys.executable)
+    if source == target or Path(get_base_dir()) == source.parent:
+        return False
+    if target.exists() and parse_version(load_app_state().get("current_version") or "0") > parse_version(CURRENT_VERSION):
+        raise RuntimeError("A newer installation exists. Open " + str(target))
+    if not backup_database_for_update(DEFAULT_DB_PATH):
+        raise IOError("Cannot create the pre-install database backup")
+    replaced = install_binary(source, target, wait_seconds=25)
+    try:
+        launch_binary(target, *(["--autorun"] if "--autorun" in sys.argv else []))
+    except OSError:
+        previous = target.with_suffix(".previous.exe")
+        if replaced and previous.exists():
+            _copy_verified(previous, target)
+        raise
+    return True
+
+
+def apply_update_and_restart(new_binary_path: str) -> bool:
+    from database import backup_database_for_update, DEFAULT_DB_PATH
+    if not getattr(sys, "frozen", False):
+        return False
+    if Path(sys.executable).parent == Path(get_base_dir()):
+        raise RuntimeError("Portable installation. Close the app and copy the downloaded EXE beside portable.txt: " + new_binary_path)
+    if not backup_database_for_update(DEFAULT_DB_PATH):
+        raise IOError("Cannot create a pre-update database backup")
+    launch_binary(new_binary_path)
+    return True

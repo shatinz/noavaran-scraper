@@ -21,10 +21,10 @@ from database import (
 from models import ContactEntity, ActiveProject
 
 
-def test_version_bump_to_2_3_0():
-    """Verify application version is bumped to 2.3.0."""
-    assert updater.CURRENT_VERSION == "2.3.0"
-    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 3, 0)
+def test_version_bump_to_2_3_1():
+    """Verify application version is bumped to 2.3.1."""
+    assert updater.CURRENT_VERSION == "2.3.1"
+    assert updater.parse_version(updater.CURRENT_VERSION) == (2, 3, 1)
     assert updater.parse_version(updater.CURRENT_VERSION) > updater.parse_version("2.2.0")
 
 
@@ -123,56 +123,17 @@ def test_persistence_across_app_sessions():
         assert any("برج آفتاب" in proj.project_name for proj in projects_reloaded)
 
 
-def test_cleanup_previous_versions():
-    """Verify that cleanup_previous_versions automatically deletes previous versions and preserves the existing one."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        # Mock base_dir to tmp_dir
-        with patch("updater.get_base_dir", return_value=tmp_dir):
-            current_exe = os.path.join(tmp_dir, "NoavaranScraper.exe")
-            with open(current_exe, "w") as f:
-                f.write("current v2.2.2 binary")
-
-            # 1. Simulate an old version recorded in app_state.json
-            old_recorded_exe = os.path.join(tmp_dir, "NoavaranScraper_v2.2.0.exe")
-            with open(old_recorded_exe, "w") as f:
-                f.write("old v2.2.0 binary")
-
-            state = {
-                "current_version": "2.2.0",
-                "current_exe": old_recorded_exe,
-            }
-            updater.save_app_state(state)
-
-            # 2. Simulate leftover backup and staging files
-            old_backup = os.path.join(tmp_dir, "NoavaranScraper.exe.old_version")
-            with open(old_backup, "w") as f:
-                f.write("old backup")
-
-            updates_dir = os.path.join(tmp_dir, "updates")
-            os.makedirs(updates_dir, exist_ok=True)
-            staged_part = os.path.join(updates_dir, "NoavaranScraper.exe.part")
-            with open(staged_part, "w") as f:
-                f.write("partial download")
-
-            # Run cleanup
-            with patch.object(sys, "frozen", True, create=True):
-                del_count, deleted = updater.cleanup_previous_versions(
-                    current_version="2.2.2",
-                    current_exe=current_exe,
-                )
-
-            assert del_count >= 3
-            # Current existing version MUST be preserved
-            assert os.path.exists(current_exe)
-            # Old version, backup, and staged part MUST be deleted
-            assert not os.path.exists(old_recorded_exe)
-            assert not os.path.exists(old_backup)
-            assert not os.path.exists(staged_part)
-
-            # App state must now reflect existing version
-            new_state = updater.load_app_state()
-            assert new_state["current_version"] == "2.2.2"
-            assert os.path.normcase(new_state["current_exe"]) == os.path.normcase(current_exe)
+def test_launch_preserves_previous_versions(tmp_path):
+    old = tmp_path / "old.exe"
+    old.write_bytes(b"working")
+    previous = tmp_path / "NoavaranScraper.exe.old_version"
+    previous.write_bytes(b"recovery")
+    with patch("updater.get_base_dir", return_value=str(tmp_path)):
+        updater.save_app_state(dict(current_exe=str(old), pending_delete_exe=str(old)))
+        updater.record_app_launch(current_exe=str(tmp_path / "new.exe"))
+        assert "pending_delete_exe" not in updater.load_app_state()
+        assert old.read_bytes() == b"working"
+        assert previous.read_bytes() == b"recovery"
 
 
 def test_database_stability_during_updates():

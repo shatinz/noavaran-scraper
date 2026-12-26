@@ -29,6 +29,8 @@ except Exception:
     pass
 
 import autorun
+import persistence
+from pathlib import Path
 from database import (
     DEFAULT_DB_PATH,
     init_db,
@@ -1566,12 +1568,30 @@ class ScraperApp:
         self._append_log(f"📁 پایگاه داده در حال استفاده: {self.db_path}", tag="dim")
         if getattr(sys, "frozen", False) and is_temp_directory(os.path.dirname(sys.executable)):
             self._append_log("ℹ️ اجرای مستقیم از فایل فشرده (ZIP): تمامی سرنخ‌ها و داده‌ها به صورت خودکار در فضای دائمی سیستم (AppData) ذخیره می‌شوند و هرگز پاک نخواهند شد.", tag="info")
-        try:
-            del_cnt, del_items = updater.cleanup_previous_versions()
-            if del_cnt > 0:
-                self._append_log(f"🧹 نسخه قبلی برنامه با موفقیت از سیستم پاکسازی شد ({del_cnt} مورد).", tag="info")
-        except Exception:
-            pass
+        if getattr(sys, "frozen", False):
+            if updater.installed_path() == Path(sys.executable) and not is_temp_directory(os.path.dirname(sys.executable)):
+                try:
+                    persistence.install_shortcuts(updater.installed_path())
+                except Exception as exc:
+                    self._append_log(f"Shortcut error: {exc}", tag="error")
+                try:
+                    persistence.schedule_weekly(sys.executable)
+                except Exception as exc:
+                    self._append_log(f"Weekly schedule unavailable, backup on launch: {exc}", tag="warning")
+                info = autorun.get_autorun_info()
+                if info.get("enabled") and sys.executable.lower() not in info.get("command", "").lower():
+                    autorun.set_autorun(True, info.get("auto_crawl", False))
+            self._append_log(f"📁 پوشه پشتیبان هفتگی {persistence.weekly_dir(self.db_path)}", tag="info")
+            self._check_weekly_backup()
+
+    def _check_weekly_backup(self):
+        def backup():
+            try:
+                persistence.weekly_backup(self.db_path)
+            except Exception as exc:
+                self.msg_queue.put(("log", f"Weekly backup failed: {exc}"))
+        threading.Thread(target=backup, daemon=True).start()
+        self._backup_job = self.root.after(3600000, self._check_weekly_backup)
 
     def _refresh_stats(self):
         try:
@@ -1964,7 +1984,7 @@ class ScraperApp:
             self.msg_queue.put(("update_check_result", (res, interactive)))
         threading.Thread(target=worker, daemon=True).start()
 
-    def _start_download_and_install(self, download_url: str, asset_name: Optional[str] = None):
+    def _start_download_and_install(self, download_url, size, digest):
         dl_win = tk.Toplevel(self.root)
         dl_win.title("دریافت نسخه جدید نوآوران پنجره")
         dl_win.geometry("440x180")
@@ -1999,7 +2019,7 @@ class ScraperApp:
                 self.msg_queue.put(("update_download_progress", (pct, downloaded, total, pbar, lbl_status)))
 
             try:
-                downloaded_file = updater.download_update(download_url, progress_callback=on_progress)
+                downloaded_file = updater.download_update(download_url, progress_callback=on_progress, expected_size=size, digest=digest)
                 self.msg_queue.put(("update_download_done", (downloaded_file, dl_win)))
             except Exception as e:
                 self.msg_queue.put(("update_error", (str(e), dl_win)))
@@ -2484,7 +2504,7 @@ class ScraperApp:
                             f"آیا مایلید نسخه جدید به صورت خودکار دانلود و نصب شود؟"
                         )
                         if messagebox.askyesno("به‌روزرسانی خودکار نوآوران پنجره", msg):
-                            self._start_download_and_install(res["download_url"], res.get("asset_name"))
+                            self._start_download_and_install(res["download_url"], res["asset_size"], res["digest"])
                     elif interactive:
                         messagebox.showinfo("برنامه به‌روز است", f"شما در حال حاضر از آخرین نسخه برنامه ({updater.CURRENT_VERSION}) استفاده می‌کنید.")
 
@@ -2510,7 +2530,12 @@ class ScraperApp:
                         "دانلود نسخه جدید با موفقیت به پایان رسید.\nبرنامه جهت جایگزینی فایل اجرایی بسته و نسخه جدید راه‌اندازی خواهد شد.\nآیا مایل به راه‌اندازی نسخه جدید هستید؟"
                     ):
                         if getattr(sys, "frozen", False):
-                            updater.apply_update_and_restart(file_path)
+                            try:
+                                if updater.apply_update_and_restart(file_path):
+                                    self.close()
+                                    return
+                            except Exception as exc:
+                                messagebox.showerror("خطای نصب", str(exc))
                         else:
                             messagebox.showinfo("محیط توسعه", f"فایل به‌روزرسانی در مسیر زیر ذخیره شد:\n{file_path}\n(در محیط کد منبع پایتون، جایگزینی خودکار مفسر انجام نمی‌شود)")
 
@@ -2630,6 +2655,8 @@ class ScraperApp:
 
     def close(self):
         self._closing = True
+        if getattr(self, "_backup_job", None):
+            self.root.after_cancel(self._backup_job)
         checkpoint_db(self.db_path)
         self.stop_event.set()
         if hasattr(self, "_poll_job") and self._poll_job:

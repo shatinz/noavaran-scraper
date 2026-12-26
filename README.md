@@ -6,7 +6,15 @@
 ![Architecture](https://img.shields.io/badge/Architecture-Heuristic%20Zero--Token-emerald.svg)
 ![License](https://img.shields.io/badge/License-Proprietary-red.svg)
 
-### Windows v2.3.0
+### Windows recovery installer v2.3.1
+
+Close any running copy and open the new standalone EXE under the same Windows account. It installs in `%LOCALAPPDATA%\Programs\NoavaranScraper`, keeps the supplied EXE, and preserves a replaced program as `NoavaranScraper.previous.exe`. Launch from the desktop or Start menu after installation. Explicit portable mode stays portable.
+
+The standard installation uses `%LOCALAPPDATA%\NoavaranScraper\data\scraper_cache.db`. Pre-install snapshots stay in the adjacent `backups` folder. Weekly SQLite snapshots go to `%USERPROFILE%\NoavaranScraper Backups\Weekly`, outside both application folders. Windows Task Scheduler runs the installed EXE with `--weekly-backup` on Monday at 10 AM under the signed-in user. Startup and hourly checks fill missed weeks while the GUI runs. One verified snapshot is kept per ISO week. These are local copies on the same computer.
+
+If the primary database is missing or zero bytes, the application tries the newest readable snapshot before creating a fresh database. For a manual restore, close the application, preserve the entire data folder including WAL files, and copy a verified snapshot into a fresh data folder as `scraper_cache.db`. Never mix SQLite sidecar files from different snapshots.
+
+### Discovery in v2.3.0 and later
 
 Start Scraper runs continuously by default while the application is open. Uncheck Continuous for one cycle. Stop interrupts the delay between cycles. A request already in progress can finish first. The command line `run` still runs one cycle.
 
