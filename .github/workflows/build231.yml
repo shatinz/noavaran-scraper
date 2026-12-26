@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d2c9c5404cadfc0c8703c0c5b87b6fd36c2ec21f
+          ref: f4203d7be41b7076b76d6dd5eb1d6d263168dc7e
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -52,5 +52,5 @@ jobs:
           def gh(*args):
               return subprocess.run(["gh",*args],stdin=subprocess.DEVNULL,capture_output=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=150,check=True).stdout
           d=json.loads(gh("api","repos/shatinz/noavaran-scraper/releases/498390231"))
-          assert d["draft"] and d["prerelease"] and d["target_commitish"]=="d2c9c5404cadfc0c8703c0c5b87b6fd36c2ec21f"
+          assert d["draft"] and d["prerelease"] and d["target_commitish"]=="f4203d7be41b7076b76d6dd5eb1d6d263168dc7e"
           gh("release","upload","v2.3.1","NoavaranScraper-Setup-2.3.1.exe")
